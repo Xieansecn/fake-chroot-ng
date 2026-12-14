@@ -67,6 +67,15 @@ void cng_flush_icache(void *start, void *end);
 extern char __cng_image_start[];
 extern char __cng_image_end[];
 
+/* Host AT_HWCAP / AT_HWCAP2 recorded at process startup. */
+extern unsigned long cng_hwcap, cng_hwcap2;
+
+/* Strip AArch64 Top-Byte-Ignore (TBI / MTE) tag bits [63:56] from a user
+ * virtual address before comparing against untagged VMA bounds. */
+static inline unsigned long cng_untag(unsigned long addr) {
+    return addr & 0x00FFFFFFFFFFFFFFUL;
+}
+
 /* Does [addr, addr+len) overlap the image? A length that wraps past the top of
  * the address space counts as reaching everything above `addr`, since that is
  * what mapping it would have to cover. */

@@ -207,6 +207,7 @@ cng_svc_tramp_tpl_end:
     .arch_extension fp
     .balign 4
 cng_rwtest_fn:                      /* (void *results, const char *path) */
+    hint    #34                 /* bti c */
     mov     x10, x0                 /* result buffer; x0 is about to be a fd */
     mov     x12, x1                 /* path, likewise for x1 */
     movz    x11, #0xfd00            /* an FP value live across a syscall is */
@@ -296,6 +297,7 @@ cng_rwtest_fn_end:
     .global cng_rwtest_gen_fn_end
     .balign 4
 cng_rwtest_gen_fn:                  /* (void *results) */
+    hint    #34                 /* bti c */
     mov     x10, x0
     mov     x14, #0x9a9a            /* cleared iff the move was not honoured */
     mov     x12, #0x0c0c

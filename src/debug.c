@@ -5893,6 +5893,167 @@ int cng_cmd_execmaptest(int argc, char **argv, char **envp,
     sys_munmap(ref, 3 * pg);
     sys_munmap(rtail, pg);
     sys_close((int)fd);
+
+    /* Phase 2B: TBI/MTE tag stripping on monitor overlap checks. */
+    {
+        unsigned long img = (unsigned long)__cng_image_start;
+        int t1 = cng_hits_image(0xb400000000000000UL | img, 4096) == 1;
+        int t2 = cng_hits_monitor(0xab00000000000000UL | img, 4096) == 1;
+        int t3 = cng_hits_monitor(0xb400000000100000UL, 4096) == 0;
+        int uok = t1 && t2 && t3;
+        cng_dprintf(1, "execmap untag: img=%d mon=%d miss=%d -> %s\n", t1, t2,
+                    t3, uok ? "OK" : "FAIL");
+        fails += !uok;
+    }
+
+    /* Phase 2C: 16 KiB page host 4 KiB-aligned .so compatibility fallback. */
+    {
+        long m16 = sys_memfd_create("cng-execmap-16k", 0);
+        int cok = 0;
+        if (m16 >= 0) {
+            unsigned char page4k[4096];
+            memset(page4k, 0x33, sizeof page4k);
+            sys_write((int)m16, page4k, sizeof page4k);
+            memset(page4k, 0x77, sizeof page4k);
+            sys_write((int)m16, page4k, sizeof page4k);
+            unsigned long saved_pg = cng_page_size;
+            cng_page_size = 16384;
+            cng_g_execmap_force = 1;
+            long m = cng_execmap(0, 4096, CNG_PROT_READ | CNG_PROT_EXEC,
+                                 CNG_MAP_PRIVATE, m16, 4096);
+            cng_g_execmap_force = 0;
+            if (!cng_is_err(m) && m > 0) {
+                cok = (*(volatile unsigned char *)m == 0x77);
+                sys_munmap((void *)m, 16384);
+            }
+            cng_page_size = saved_pg;
+            sys_close((int)m16);
+        }
+        cng_dprintf(1, "execmap 16k-compat: ok=%d -> %s\n", cok,
+                    cok ? "OK" : "FAIL");
+        fails += !cok;
+    }
+
+    /* Phase 2A: PT_GNU_PROPERTY BTI detection and PROT_BTI VMA flag check. */
+    {
+        long mb = sys_memfd_create("cng-bti-elf", 0);
+        int bti_ok = 0, vm_bti = -1;
+        if (mb >= 0) {
+            unsigned char img[4096];
+            memset(img, 0, sizeof img);
+            Elf64_Ehdr eh;
+            memset(&eh, 0, sizeof eh);
+            eh.e_ident[0] = ELF_MAG0;
+            eh.e_ident[1] = ELF_MAG1;
+            eh.e_ident[2] = ELF_MAG2;
+            eh.e_ident[3] = ELF_MAG3;
+            eh.e_ident[EI_CLASS] = ELFCLASS64;
+            eh.e_ident[EI_DATA] = ELFDATA2LSB;
+            eh.e_type = ET_DYN;
+            eh.e_machine = EM_AARCH64;
+            eh.e_version = 1;
+            eh.e_phoff = sizeof eh;
+            eh.e_phentsize = sizeof(Elf64_Phdr);
+            eh.e_phnum = 2;
+            Elf64_Phdr ph[2];
+            memset(ph, 0, sizeof ph);
+            ph[0].p_type = PT_LOAD;
+            ph[0].p_flags = PF_R | PF_X;
+            ph[0].p_filesz = 4096;
+            ph[0].p_memsz = 4096;
+            ph[0].p_align = 4096;
+            ph[1].p_type = PT_GNU_PROPERTY;
+            ph[1].p_flags = PF_R;
+            ph[1].p_offset = 256;
+            ph[1].p_vaddr = 256;
+            ph[1].p_filesz = 32;
+            ph[1].p_memsz = 32;
+            ph[1].p_align = 8;
+            memcpy(img, &eh, sizeof eh);
+            memcpy(img + sizeof eh, ph, sizeof ph);
+            /* Note header + "GNU\0" + GNU_PROPERTY_AARCH64_FEATURE_1_BTI */
+            Elf64_Nhdr nh = {4, 16, NT_GNU_PROPERTY_TYPE_0};
+            uint32_t prop[4] = {GNU_PROPERTY_AARCH64_FEATURE_1_AND, 4,
+                                GNU_PROPERTY_AARCH64_FEATURE_1_BTI, 0};
+            memcpy(img + 256, &nh, sizeof nh);
+            memcpy(img + 256 + sizeof nh, "GNU", 4);
+            memcpy(img + 256 + 16, prop, sizeof prop);
+            /* AArch64: bti c; ret */
+            uint32_t code[2] = {0xD503245Fu, 0xD65F03C0u};
+            memcpy(img + 512, code, sizeof code);
+            sys_write((int)mb, img, sizeof img);
+            CNG_SYS(__NR_fchmod, (int)mb, 0755, 0, 0, 0, 0);
+
+            struct cng_elf_plan plan;
+            struct cng_loaded ld;
+            int prc = cng_elf_plan_fd((int)mb, &plan, &ld);
+            int mrc = (prc == CNG_LOAD_OK) ? cng_elf_map(&plan, 0, &ld) : prc;
+            cng_elf_plan_release(&plan);
+
+            int no_bti_ok = 0;
+            /* Same ELF with PT_GNU_PROPERTY turned into PT_NULL -> bti=0 */
+            ph[1].p_type = PT_NULL;
+            sys_pwrite64((int)mb, &ph[1], sizeof ph[1],
+                         (long)(sizeof eh + sizeof ph[0]));
+            struct cng_elf_plan p2;
+            struct cng_loaded l2;
+            if (cng_elf_plan_fd((int)mb, &p2, &l2) == CNG_LOAD_OK) {
+                no_bti_ok = (p2.bti == 0);
+                cng_elf_plan_release(&p2);
+            }
+
+            if (prc == CNG_LOAD_OK && mrc == CNG_LOAD_OK) {
+                if (cng_hwcap2 & CNG_HWCAP2_BTI) {
+                    /* Verify VmFlags in /proc/self/smaps contains "bt". */
+                    long sfd = sys_openat(CNG_AT_FDCWD, "/proc/self/smaps",
+                                          CNG_O_RDONLY | CNG_O_CLOEXEC, 0);
+                    if (sfd >= 0) {
+                        char sb[4096], target[32];
+                        cng_snprintf(target, sizeof target, "%lx-", ld.load_lo);
+                        size_t tlen = strlen(target);
+                        int in_vma = 0;
+                        long sn;
+                        size_t carry = 0;
+                        vm_bti = 0;
+                        while ((sn = sys_read((int)sfd, sb + carry,
+                                              sizeof sb - 1 - carry)) > 0) {
+                            sn += (long)carry;
+                            sb[sn] = 0;
+                            char *p = sb, *nl;
+                            while ((nl = strchr(p, '\n'))) {
+                                *nl = 0;
+                                if (!in_vma && strncmp(p, target, tlen) == 0)
+                                    in_vma = 1;
+                                else if (in_vma && strncmp(p, "VmFlags:", 8) == 0) {
+                                    for (char *q = p + 8; *q; q++)
+                                        if (q[0] == ' ' && q[1] == 'b' &&
+                                            q[2] == 't' &&
+                                            (q[3] == ' ' || q[3] == '\0'))
+                                            vm_bti = 1;
+                                    in_vma = 0;
+                                }
+                                p = nl + 1;
+                            }
+                            carry = strlen(p);
+                            if (carry >= sizeof sb - 1)
+                                carry = 0;
+                            else
+                                memmove(sb, p, carry);
+                        }
+                        sys_close((int)sfd);
+                    }
+                }
+                bti_ok = (plan.bti == 1 && ld.bti == 1 && no_bti_ok &&
+                          (vm_bti != 0));
+                sys_munmap((void *)ld.map_lo, ld.map_len);
+            }
+            sys_close((int)mb);
+        }
+        cng_dprintf(1, "execmap bti-prop: ok=%d vm_bti=%d -> %s\n", bti_ok,
+                    vm_bti, bti_ok ? "OK" : "FAIL");
+        fails += !bti_ok;
+    }
+
     cng_dprintf(1, "execmap: %d failure(s)\n", fails);
     return fails ? 1 : 0;
 }

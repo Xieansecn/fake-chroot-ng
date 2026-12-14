@@ -18,6 +18,7 @@ else
 fi
 check_contains "kernel section" "kernel:" "$out"
 check_contains "machine aarch64" "aarch64" "$out"
+check_contains "hwcap2 reported" "hwcap2" "$out"
 check_contains "noexec section present" "noexec mounts" "$out"
 check_contains "verdict present" "verdict:" "$out"
 

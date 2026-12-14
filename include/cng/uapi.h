@@ -59,6 +59,17 @@
 #define CNG_PROT_READ   0x1
 #define CNG_PROT_WRITE  0x2
 #define CNG_PROT_EXEC   0x4
+#define CNG_PROT_BTI    0x10 /* arm64 Branch Target Identification */
+#define CNG_PROT_MTE    0x20 /* arm64 Memory Tagging Extension */
+
+/* AArch64 AT_HWCAP / AT_HWCAP2 feature bits */
+#define CNG_HWCAP_SVE   (1UL << 22)
+#define CNG_HWCAP_PACA  (1UL << 30)
+#define CNG_HWCAP_PACG  (1UL << 31)
+#define CNG_HWCAP2_BTI  (1UL << 0)
+#define CNG_HWCAP2_SVE2 (1UL << 1)
+#define CNG_HWCAP2_MTE  (1UL << 18)
+#define CNG_HWCAP2_MTE3 (1UL << 28)
 
 /* mmap flags */
 #define CNG_MAP_SHARED          0x01

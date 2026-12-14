@@ -12,6 +12,7 @@
     .global cng_flush_icache
     .type cng_flush_icache, %function
 cng_flush_icache:
+    hint    #34                 /* bti c */
     mrs     x3, ctr_el0
     /* D-cache line size = 4 << CTR_EL0.DminLine[19:16] */
     ubfx    x4, x3, #16, #4

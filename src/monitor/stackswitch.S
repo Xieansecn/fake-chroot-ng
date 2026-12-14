@@ -17,6 +17,7 @@
     .global cng_run_on_stack
     .type cng_run_on_stack, %function
 cng_run_on_stack:
+    hint    #34                 /* bti c */
     mov     x9, x1              /* fn */
     mov     x10, sp             /* caller SP */
     mov     sp, x0              /* switch to the scratch stack */

@@ -102,6 +102,7 @@ int cng_own_ready(void) {
 int cng_hits_monitor(unsigned long addr, unsigned long len) {
     if (!len)
         return 0; /* an empty range covers nothing */
+    addr = cng_untag(addr);
     unsigned long end = addr + len;
     if (end < addr)
         end = ~0UL;

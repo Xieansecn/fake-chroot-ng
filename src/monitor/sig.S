@@ -9,6 +9,7 @@
     .global cng_sigrestore
     .type cng_sigrestore, %function
 cng_sigrestore:
+    hint    #34                 /* bti c */
     mov     x8, #139            /* __NR_rt_sigreturn */
     svc     #0
     .size cng_sigrestore, . - cng_sigrestore
@@ -21,6 +22,7 @@ cng_sigrestore:
     .global cng_probe_svc
     .type cng_probe_svc, %function
 cng_probe_svc:
+    hint    #34                 /* bti c */
     mov     x8, x1
     mov     x1, #0
     mov     x2, #0

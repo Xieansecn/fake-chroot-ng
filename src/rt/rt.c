@@ -513,6 +513,7 @@ int cng_hits_image(unsigned long addr, unsigned long len) {
     unsigned long hi = (unsigned long)__cng_image_end;
     if (!len)
         return 0; /* an empty range covers nothing */
+    addr = cng_untag(addr);
     unsigned long end = addr + len;
     if (end < addr)
         end = ~0UL;
@@ -521,9 +522,10 @@ int cng_hits_image(unsigned long addr, unsigned long len) {
 
 /* ---- process bootstrap ------------------------------------------------ */
 
-/* Actual page size, set from auxv AT_PAGESZ (declared in loader.h). Some
- * Android devices use 16 KiB pages, so never assume 4096. */
+/* Actual page size and hardware caps from auxv (declared in loader.h / rt.h). */
 unsigned long cng_page_size = 4096;
+unsigned long cng_hwcap = 0;
+unsigned long cng_hwcap2 = 0;
 
 int cng_main(int argc, char **argv, char **envp, unsigned long *auxv);
 
@@ -536,9 +538,14 @@ void cng_bootstrap(unsigned long *sp) {
         p++;
     unsigned long *auxv = (unsigned long *)(p + 1);
 
-    for (unsigned long *a = auxv; a[0] != 0; a += 2)
+    for (unsigned long *a = auxv; a[0] != 0; a += 2) {
         if (a[0] == 6 /* AT_PAGESZ */ && a[1])
             cng_page_size = a[1];
+        else if (a[0] == 16 /* AT_HWCAP */)
+            cng_hwcap = a[1];
+        else if (a[0] == 26 /* AT_HWCAP2 */)
+            cng_hwcap2 = a[1];
+    }
 
     int rc = cng_main((int)argc, argv, envp, auxv);
     sys_exit_group(rc);

@@ -63,7 +63,7 @@ void cng_loader_check_execmem(void) {
  * execmem (anon PROT_EXEC). Returns CNG_LOAD_EEXEC if mprotect(RX) is denied so
  * the caller can retry file-backed. Supports M8 svc rewriting. */
 static int map_anon(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph,
-                    int is_dyn, unsigned long lo, unsigned long span,
+                    int is_dyn, int bti, unsigned long lo, unsigned long span,
                     unsigned long base_hint, unsigned long *bias_out,
                     unsigned long *maplen_out) {
     unsigned long pool_extra = cng_g_rewrite ? CNG_TRAMP_POOL : 0;
@@ -168,7 +168,14 @@ static int map_anon(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph,
         }
         if (!covered)
             continue;
-        long mr = sys_mprotect((void *)ps, pe - ps, prot);
+        int eff_prot = prot;
+        if ((prot & CNG_PROT_EXEC) && bti && (cng_hwcap2 & CNG_HWCAP2_BTI))
+            eff_prot |= CNG_PROT_BTI;
+        long mr = sys_mprotect((void *)ps, pe - ps, eff_prot);
+        if (mr == -EINVAL && (eff_prot & CNG_PROT_BTI)) {
+            eff_prot &= ~CNG_PROT_BTI;
+            mr = sys_mprotect((void *)ps, pe - ps, eff_prot);
+        }
         if (mr < 0) {
             sys_munmap(seg, span + pool_extra);
             if (mr == -EACCES && (prot & CNG_PROT_EXEC))
@@ -190,7 +197,7 @@ static int map_anon(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph,
  * from the file, plus anon BSS. No execmem needed; needs an exec-permitted
  * mount. No M8 rewriting (code pages aren't writable). */
 static int map_file(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph,
-                    int is_dyn, unsigned long lo, unsigned long span,
+                    int is_dyn, int bti, unsigned long lo, unsigned long span,
                     unsigned long base_hint, unsigned long *bias_out,
                     unsigned long *maplen_out) {
     int rflags = CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS;
@@ -230,9 +237,19 @@ static int map_file(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph,
                 return CNG_LOAD_EMAP;
             }
             unsigned long map_len = cng_page_up(fileend) - vpage;
-            void *m = sys_mmap((void *)vpage, map_len, prot,
+            int eff_prot = prot;
+            if ((prot & CNG_PROT_EXEC) && bti && (cng_hwcap2 & CNG_HWCAP2_BTI))
+                eff_prot |= CNG_PROT_BTI;
+            void *m = sys_mmap((void *)vpage, map_len, eff_prot,
                                CNG_MAP_PRIVATE | CNG_MAP_FIXED, fd,
                                (long)(ph[i].p_offset - (vstart - vpage)));
+            if ((m == CNG_MAP_FAILED || cng_is_err((long)m)) &&
+                (long)m == -EINVAL && (eff_prot & CNG_PROT_BTI)) {
+                eff_prot &= ~CNG_PROT_BTI;
+                m = sys_mmap((void *)vpage, map_len, eff_prot,
+                             CNG_MAP_PRIVATE | CNG_MAP_FIXED, fd,
+                             (long)(ph[i].p_offset - (vstart - vpage)));
+            }
             if (m == CNG_MAP_FAILED || cng_is_err((long)m)) {
                 cng_dprintf(2, "chroot-ng: load: file mmap(%lx len=%lu prot=%d)"
                                " errno=%d\n",
@@ -284,6 +301,59 @@ static int map_file(int fd, const Elf64_Ehdr *eh, const Elf64_Phdr *ph,
 
 /* ---- the header pass: read and validate, map nothing ------------------- */
 
+/* Parse a PT_GNU_PROPERTY note segment and return 1 if it advertises
+ * GNU_PROPERTY_AARCH64_FEATURE_1_BTI. Bounded and fail-safe (returns 0 on
+ * malformed or oversized notes). */
+static int parse_gnu_property_bti(int fd, const Elf64_Phdr *ph) {
+    if (ph->p_filesz < sizeof(Elf64_Nhdr) || ph->p_filesz > 512)
+        return 0;
+    unsigned char buf[512];
+    size_t sz = (size_t)ph->p_filesz;
+    if (read_exact(fd, buf, sz, (long)ph->p_offset) != (long)sz)
+        return 0;
+    size_t off = 0;
+    while (off + sizeof(Elf64_Nhdr) <= sz) {
+        Elf64_Nhdr nh;
+        memcpy(&nh, buf + off, sizeof nh);
+        off += sizeof nh;
+        size_t name_pad = (nh.n_namesz + 3u) & ~3u;
+        size_t desc_pad = (nh.n_descsz + 7u) & ~7u;
+        if (name_pad < nh.n_namesz || desc_pad < nh.n_descsz ||
+            off + name_pad > sz || off + name_pad + nh.n_descsz > sz)
+            break;
+        int is_gnu_prop = (nh.n_type == NT_GNU_PROPERTY_TYPE_0 &&
+                           nh.n_namesz == 4 &&
+                           memcmp(buf + off, "GNU", 4) == 0);
+        size_t doff = off + name_pad;
+        size_t dend = doff + nh.n_descsz;
+        if (is_gnu_prop) {
+            while (doff + 8 <= dend) {
+                uint32_t pr_type, pr_datasz;
+                memcpy(&pr_type, buf + doff, 4);
+                memcpy(&pr_datasz, buf + doff + 4, 4);
+                doff += 8;
+                size_t dpad = (pr_datasz + 7u) & ~7u;
+                if (dpad < pr_datasz || doff + pr_datasz > dend)
+                    break;
+                if (pr_type == GNU_PROPERTY_AARCH64_FEATURE_1_AND &&
+                    pr_datasz == 4) {
+                    uint32_t feat = 0;
+                    memcpy(&feat, buf + doff, 4);
+                    if (feat & GNU_PROPERTY_AARCH64_FEATURE_1_BTI)
+                        return 1;
+                }
+                if (doff + dpad > dend)
+                    break;
+                doff += dpad;
+            }
+        }
+        if (off + name_pad + desc_pad > sz)
+            break;
+        off += name_pad + desc_pad;
+    }
+    return 0;
+}
+
 static int elf_read_headers(int fd, struct cng_elf_plan *plan,
                             struct cng_loaded *out) {
     Elf64_Ehdr *eh = &plan->eh;
@@ -309,6 +379,9 @@ static int elf_read_headers(int fd, struct cng_elf_plan *plan,
     unsigned long lo = ~0UL, hi = 0;
     int nload = 0;
     for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_GNU_PROPERTY &&
+            parse_gnu_property_bti(fd, &ph[i]))
+            plan->bti = 1;
         if (ph[i].p_type == PT_INTERP) {
             /* PT_INTERP decides which of two entry points the guest starts at,
              * so a header that names an interpreter and a load that ignores it
@@ -471,6 +544,7 @@ int cng_elf_plan_fd(int fd, struct cng_elf_plan *plan, struct cng_loaded *out) {
     plan->fd = fd; /* borrowed: the caller owns it, so never own_fd */
     plan->own_fd = 0;
     plan->err = 0;
+    plan->bti = 0;
     plan->file_ok = 0; /* the header pass decides; a plan that never got one
                         * carries the answer that maps nothing */
     int rc = elf_check_execable(fd);
@@ -487,6 +561,7 @@ int cng_elf_plan(const char *path, struct cng_elf_plan *plan,
     plan->fd = -1;
     plan->own_fd = 0;
     plan->err = 0;
+    plan->bti = 0;
     plan->file_ok = 0;
     /* The path is a host path the walk produced, opened pinned (cng/pin.h):
      * against the directory the walk reached, so a link swapped in behind it
@@ -538,10 +613,10 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
         cng_hits_monitor(lo, span + (cng_g_rewrite ? CNG_TRAMP_POOL : 0)))
         return CNG_LOAD_ECLOBBER;
     int anon = !cng_g_loader_file;
-    int rc = anon ? map_anon(plan->fd, eh, ph, plan->is_dyn, lo, span,
-                             base_hint, &bias, &maplen)
-                  : map_file(plan->fd, eh, ph, plan->is_dyn, lo, span,
-                             base_hint, &bias, &maplen);
+    int rc = anon ? map_anon(plan->fd, eh, ph, plan->is_dyn, plan->bti, lo,
+                             span, base_hint, &bias, &maplen)
+                  : map_file(plan->fd, eh, ph, plan->is_dyn, plan->bti, lo,
+                             span, base_hint, &bias, &maplen);
     if (rc == CNG_LOAD_EEXEC) {
         /* Anonymous executable memory was denied (e.g. NO_NEW_PRIVS revoking
          * execmem on Android). Fall back to file-backed exec mapping, which
@@ -556,8 +631,8 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
         if (!plan->file_ok)
             return CNG_LOAD_EINVAL;
         anon = 0;
-        rc = map_file(plan->fd, eh, ph, plan->is_dyn, lo, span, base_hint, &bias,
-                      &maplen);
+        rc = map_file(plan->fd, eh, ph, plan->is_dyn, plan->bti, lo, span,
+                      base_hint, &bias, &maplen);
     }
     if (rc != CNG_LOAD_OK)
         return rc;
@@ -595,6 +670,7 @@ int cng_elf_map(const struct cng_elf_plan *plan, unsigned long base_hint,
         out->ncopied++;
     }
     out->is_dyn = plan->is_dyn;
+    out->bti = plan->bti;
     return CNG_LOAD_OK;
 }
 

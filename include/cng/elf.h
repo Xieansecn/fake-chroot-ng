@@ -72,8 +72,20 @@ typedef struct {
 #define PT_NOTE    4
 #define PT_PHDR    6
 #define PT_TLS     7
-#define PT_GNU_STACK  0x6474e551
-#define PT_GNU_RELRO  0x6474e552
+#define PT_GNU_STACK    0x6474e551
+#define PT_GNU_RELRO    0x6474e552
+#define PT_GNU_PROPERTY 0x6474e553
+
+typedef struct {
+    uint32_t n_namesz;
+    uint32_t n_descsz;
+    uint32_t n_type;
+} Elf64_Nhdr;
+
+#define NT_GNU_PROPERTY_TYPE_0             5
+#define GNU_PROPERTY_AARCH64_FEATURE_1_AND 0xc0000000u
+#define GNU_PROPERTY_AARCH64_FEATURE_1_BTI 0x1u
+#define GNU_PROPERTY_AARCH64_FEATURE_1_PAC 0x2u
 
 /* p_flags */
 #define PF_X 0x1

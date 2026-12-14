@@ -238,3 +238,22 @@ if guest_cc_report "$GDIR/recurse" tests/guests/recurse.c; then
 else
     skip "stack guard guest legs: no AArch64 guest toolchain"
 fi
+
+# ARMv8.5-A BTI guest: verify cng_enter (br x16 -> BTYPE=0b01) and PROT_BTI
+# segment protection execute cleanly on BTI-capable hardware.
+if [ -n "$GUESTCC" ] &&
+    $GUESTCC -mbranch-protection=bti -O2 -o "$GDIR/bti_guest" \
+        tests/guests/hello.c 2>"$GUEST_CC_LOG"; then
+    cng_dyn_binds
+    # shellcheck disable=SC2086
+    out=$(run $GUEST_BINDS / "$GDIR/bti_guest" 2>&1); rc=$?
+    check "BTI guest exits 42 (anon loader + cng_enter)" 42 $rc
+    # shellcheck disable=SC2086
+    out=$(run -F $GUEST_BINDS / "$GDIR/bti_guest" 2>&1); rc=$?
+    check "BTI guest exits 42 (-F file-backed loader)" 42 $rc
+    # shellcheck disable=SC2086
+    out=$(run -R $GUEST_BINDS / "$GDIR/bti_guest" 2>&1); rc=$?
+    check "BTI guest exits 42 (-R svc rewriting)" 42 $rc
+else
+    skip "BTI guest leg: toolchain lacks -mbranch-protection=bti"
+fi

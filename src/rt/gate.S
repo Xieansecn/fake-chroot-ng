@@ -23,6 +23,7 @@ __cng_gate_start:
     .global cng_syscall6
     .type cng_syscall6, %function
 cng_syscall6:
+    hint    #34                 /* bti c */
     mov     x8, x6
     svc     #0
     ret
@@ -37,6 +38,7 @@ cng_syscall6:
     .global cng_syscall6_on
     .type cng_syscall6_on, %function
 cng_syscall6_on:
+    hint    #34                 /* bti c */
     mov     x9, sp
     mov     sp, x7
     mov     x8, x6
@@ -63,6 +65,7 @@ cng_syscall6_on:
     .global cng_wait_unless
     .type cng_wait_unless, %function
 cng_wait_unless:
+    hint    #34                 /* bti c */
     mov     x8, x5
     .global cng_wait_unless_check
 cng_wait_unless_check:

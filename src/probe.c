@@ -165,10 +165,20 @@ int cng_cmd_probe(int argc, char **argv, char **envp, unsigned long *auxv) {
         blocked++;
 
     /* auxv / identity */
+    unsigned long hwcap = auxv_get(auxv, CNG_AT_HWCAP, 0);
+    unsigned long hwcap2 = auxv_get(auxv, CNG_AT_HWCAP2, 0);
     hr();
     cng_puts(1, "process:\n");
     cng_dprintf(1, "  pagesize  %lu\n", auxv_get(auxv, CNG_AT_PAGESZ, 4096));
-    cng_dprintf(1, "  hwcap     0x%lx\n", auxv_get(auxv, CNG_AT_HWCAP, 0));
+    cng_dprintf(1, "  hwcap     0x%lx%s%s%s\n", hwcap,
+                (hwcap & CNG_HWCAP_SVE) ? " sve" : "",
+                (hwcap & CNG_HWCAP_PACA) ? " paca" : "",
+                (hwcap & CNG_HWCAP_PACG) ? " pacg" : "");
+    cng_dprintf(1, "  hwcap2    0x%lx%s%s%s%s\n", hwcap2,
+                (hwcap2 & CNG_HWCAP2_BTI) ? " bti" : "",
+                (hwcap2 & CNG_HWCAP2_SVE2) ? " sve2" : "",
+                (hwcap2 & CNG_HWCAP2_MTE) ? " mte" : "",
+                (hwcap2 & CNG_HWCAP2_MTE3) ? " mte3" : "");
     cng_dprintf(1, "  at_secure %lu\n", auxv_get(auxv, CNG_AT_SECURE, 0));
     cng_dprintf(1, "  uid=%d euid=%d gid=%d egid=%d\n", (int)sys_getuid(),
                 (int)sys_geteuid(), (int)sys_getgid(), (int)sys_getegid());

@@ -44,6 +44,12 @@ check_contains "the partial last page still reads as zeroes, as the kernel's doe
     "execmap page1-zeroes: ours=2 kernel=2 -> OK" "$out"
 check_contains "and the kernel's answer really is SIGBUS, not two mappings that both died" \
     "execmap kernel past-eof is SIGBUS: 1 -> OK" "$out"
+check_contains "TBI/MTE tags are stripped before monitor overlap checks" \
+    "execmap untag: img=1 mon=1 miss=1 -> OK" "$out"
+check_contains "16 KiB host serves 4 KiB-aligned mappings via anon copy" \
+    "execmap 16k-compat: ok=1 -> OK" "$out"
+check_contains "PT_GNU_PROPERTY BTI metadata is parsed and applied" \
+    "execmap bti-prop: ok=1" "$out"
 
 XMR=$(mktemp -d)
 mkdir -p "$XMR/bin" "$XMR/etc"

@@ -66,7 +66,7 @@ static int read_phdr(int fd, const Elf64_Ehdr *eh, int i, Elf64_Phdr *ph) {
  * sites and the mapping itself is already correct. Returns the number of sites
  * rewritten. */
 static int rewrite_text(int fd, unsigned long map, unsigned long off,
-                        unsigned long got) {
+                        unsigned long got, int compat_16k) {
     Elf64_Ehdr eh;
     if (fill_from_file(fd, (char *)&eh, sizeof eh, 0) != (long)sizeof eh)
         return 0;
@@ -99,8 +99,10 @@ static int rewrite_text(int fd, unsigned long map, unsigned long off,
             vlo = s;
         if (e > vhi)
             vhi = e;
-        if (!have_bias && cng_page_down(ph.p_offset) == off) {
-            bias = map - s;
+        if (!have_bias &&
+            (cng_page_down(ph.p_offset) == off ||
+             (compat_16k && (ph.p_offset & ~4095UL) == off))) {
+            bias = map - (compat_16k ? (ph.p_vaddr & ~4095UL) : s);
             have_bias = 1;
         }
     }
@@ -163,20 +165,29 @@ static int rewrite_text(int fd, unsigned long map, unsigned long off,
 long cng_execmap(unsigned long addr, unsigned long len, long prot, long flags,
                  long fd, unsigned long off) {
     int mfd = (int)fd; /* int arg: the x-register's top half may be dirty */
+    unsigned long uaddr = cng_untag(addr);
     long native = -EPERM;
+    int compat_16k = 0;
 
     /* Ask the kernel first: on an exec-permitted mount the real file mapping is
      * strictly better than a copy, and it is what everything reading
-     * /proc/self/maps expects to find. Only the two refusals a noexec mount (or
-     * an SELinux file-execute denial) produces are worth answering. */
+     * /proc/self/maps expects to find. Answer the two refusals a noexec mount
+     * (or SELinux file-execute denial) produces, plus -EINVAL when a 16 KiB
+     * kernel refuses a 4 KiB-aligned .so file offset. */
     if (!cng_g_execmap_force) {
         void *p = sys_mmap((void *)addr, len, (int)prot, (int)flags, mfd,
                            (long)off);
         if (!cng_is_err((long)p))
             return (long)p;
         native = (long)p;
-        if (native != -EPERM && native != -EACCES)
+        if (native == -EINVAL && cng_page_size > 4096 &&
+            (off & 4095UL) == 0 && (off & (cng_page_size - 1)) != 0)
+            compat_16k = 1;
+        else if (native != -EPERM && native != -EACCES)
             return native;
+    } else if (cng_page_size > 4096 && (off & 4095UL) == 0 &&
+               (off & (cng_page_size - 1)) != 0) {
+        compat_16k = 1;
     }
 
     /* A copy has private semantics whatever the file says, so MAP_SHARED must
@@ -185,13 +196,15 @@ long cng_execmap(unsigned long addr, unsigned long len, long prot, long flags,
     if ((flags & MAP_TYPE_MASK) != CNG_MAP_PRIVATE || mfd < 0)
         return native;
     unsigned long mlen = cng_page_up(len);
-    if (!len || mlen < len || (off & (cng_page_size - 1)))
+    if (!len || mlen < len || (!compat_16k && (off & (cng_page_size - 1))))
+        return native;
+    if ((flags & CNG_MAP_FIXED) && (uaddr & (cng_page_size - 1)))
         return native;
     /* The addresses that are never ours to take (see the threat-model note in
      * docs/DESIGN.md): mapping over the monitor — its image, a scratch stack,
      * a registry — would replace the code or the state serving the mapping.
      * Only MAP_FIXED can reach them — a hint is a hint. */
-    if ((flags & CNG_MAP_FIXED) && cng_hits_monitor(addr, mlen))
+    if ((flags & CNG_MAP_FIXED) && cng_hits_monitor(uaddr, mlen))
         return native;
 
     void *p = sys_mmap((void *)addr, mlen, CNG_PROT_READ | CNG_PROT_WRITE,
@@ -210,7 +223,8 @@ long cng_execmap(unsigned long addr, unsigned long len, long prot, long flags,
 
     int sites = 0;
     if (cng_g_rewrite && (prot & CNG_PROT_EXEC))
-        sites = rewrite_text(mfd, (unsigned long)p, off, (unsigned long)got);
+        sites = rewrite_text(mfd, (unsigned long)p, off, (unsigned long)got,
+                             compat_16k);
 
     if (sys_mprotect(p, mlen, (int)prot) < 0) {
         /* execmem denied as well: there is no in-process way to run this code,
@@ -231,15 +245,18 @@ long cng_execmap(unsigned long addr, unsigned long len, long prot, long flags,
      * PROT_EXEC is one no mount and no policy refuses for a file we could
      * pread, and every page of it past EOF faults exactly as the kernel's would
      * — and stops faulting if the file grows, as the kernel's would. Where even
-     * that is refused, PROT_NONE: SIGSEGV for SIGBUS, at the same place. A
-     * mapping that starts past EOF (got == 0) is the tail entire. */
+     * that is refused (or unaligned under 16K compat), PROT_NONE: SIGSEGV for
+     * SIGBUS, at the same place. A mapping that starts past EOF (got == 0) is
+     * the tail entire. */
     unsigned long have = cng_page_up((unsigned long)got);
     if (have < mlen) {
-        void *t = sys_mmap((char *)p + have, mlen - have,
-                           (int)prot & ~CNG_PROT_EXEC,
-                           CNG_MAP_PRIVATE | CNG_MAP_FIXED, mfd,
-                           (long)(off + have));
-        if (cng_is_err((long)t))
+        void *t = compat_16k
+                      ? CNG_MAP_FAILED
+                      : sys_mmap((char *)p + have, mlen - have,
+                                 (int)prot & ~(CNG_PROT_EXEC | CNG_PROT_BTI),
+                                 CNG_MAP_PRIVATE | CNG_MAP_FIXED, mfd,
+                                 (long)(off + have));
+        if (t == CNG_MAP_FAILED || cng_is_err((long)t))
             sys_mprotect((char *)p + have, mlen - have, CNG_PROT_NONE);
     }
     if (cng_g_debug)
@@ -300,6 +317,7 @@ void cng_execmap_images(const struct cng_loaded *prog,
 }
 
 int cng_execmap_copied(unsigned long addr, unsigned long len) {
+    addr = cng_untag(addr);
     unsigned long end = addr + len;
     if (end < addr)
         end = ~0UL;
@@ -348,6 +366,7 @@ static int dontunmap_probe(void) {
 long cng_execmap_dontunmap(unsigned long old, unsigned long len,
                            unsigned long nlen, long flags,
                            unsigned long naddr) {
+    old = cng_untag(old);
     int v = __atomic_load_n(&g_dontunmap_files, __ATOMIC_ACQUIRE);
     if (!v) {
         v = dontunmap_probe();

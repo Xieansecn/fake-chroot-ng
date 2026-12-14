@@ -64,6 +64,7 @@ struct cng_loaded {
     } copied[CNG_LOAD_COPIED];
     int ncopied;
     int is_dyn;            /* ET_DYN vs ET_EXEC */
+    int bti;               /* PT_GNU_PROPERTY requests AArch64 BTI */
     int has_interp;        /* PT_INTERP present */
     char interp[256];      /* interpreter path if has_interp */
 };
@@ -144,6 +145,7 @@ struct cng_elf_plan {
     unsigned long lo;  /* page-aligned bottom of the PT_LOAD span */
     unsigned long hi;  /* page-aligned top of it */
     int is_dyn;
+    int bti;           /* PT_GNU_PROPERTY carries FEATURE_1_BTI */
     int file_ok;       /* every PT_LOAD with a file part can be mapped from the
                         * file: p_offset and p_vaddr agree modulo the page
                         * size. Only the file-backed strategy needs it, and the

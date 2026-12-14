@@ -393,10 +393,11 @@ static int tramp_is_copy(const uint32_t *w) {
 
 int cng_tramp_unwind(struct cng_uregs *u) {
     unsigned long tsz = cng_tramp_size();
-    if (tsz > TRAMP_WORDS * 4 || (u->pc & 3))
+    unsigned long pc = cng_untag((unsigned long)u->pc);
+    if (tsz > TRAMP_WORDS * 4 || (pc & 3))
         return 0;
     uint32_t cur;
-    if (cng_user_copyin(&cur, (const void *)u->pc, 4) < 0)
+    if (cng_user_copyin(&cur, (const void *)pc, 4) < 0)
         return 0;
     const uint32_t *t = (const uint32_t *)cng_svc_tramp_tpl;
     unsigned long code = (unsigned long)(cng_svc_tramp_disp - cng_svc_tramp_tpl);
@@ -412,7 +413,7 @@ int cng_tramp_unwind(struct cng_uregs *u) {
         if (br ? (cur & 0xFC000000u) != B_OPCODE : cur != t[o / 4])
             continue;
         uint32_t w[TRAMP_WORDS];
-        if (cng_user_copyin(w, (const void *)(u->pc - o), tsz) < 0 ||
+        if (cng_user_copyin(w, (const void *)(pc - o), tsz) < 0 ||
             !tramp_is_copy(w))
             continue;
         u64 site4 = *(const u64 *)((const char *)w + ret); /* S+4 */
@@ -786,6 +787,7 @@ static char *lazy_emit(struct lazy_region *r, unsigned long site) {
 }
 
 int cng_rewrite_site(unsigned long site) {
+    site = cng_untag(site);
     if (!cng_g_rewrite || (site & 3) || g_lazy_off)
         return 0;
     int idle = 0;
