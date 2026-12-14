@@ -1841,6 +1841,12 @@ static void rw_move_pc(struct cng_uregs *r) {
     r->pc += 4;
 }
 
+static unsigned long g_rw_disp_calls;
+static void rw_count_disp(struct cng_uregs *r) {
+    g_rw_disp_calls++;
+    cng_tramp_dispatch(r);
+}
+
 /* rwtest's "object" is two templates memcpy'd into anonymous memory, so every
  * byte of it is code: an explicit whole-range map, rather than the headerless
  * fallback, which would put the syscall-context filter in the way of a test
@@ -2119,6 +2125,112 @@ static int rw_lazy_checks(void) {
     return !ok;
 }
 
+/* Verify the -R trampoline fast-path bitmap and Layer 2 AoT static pruning:
+ *   1. With active=1 and only openat in slow_bits, getpid takes the assembly
+ *      fast exit (disp_calls=1, not 2) while preserving every general and FP
+ *      sentinel;
+ *   2. Calling cng_tramp_fast_pt(1) (ptrace attach) disables active so getpid
+ *      immediately re-enters the dispatcher (disp_calls=2);
+ *   3. With cng_g_traps_live=1 and active=1, AoT scan prunes mov x8,#172;svc 0
+ *      (1 site rewritten instead of 2). */
+static int rw_fastpath_checks(void) {
+    size_t fsz = (size_t)(cng_rwtest_fn_end - cng_rwtest_fn);
+    unsigned long total = 4096 + CNG_TRAMP_POOL;
+    void *region = sys_mmap(0, total, CNG_PROT_READ | CNG_PROT_WRITE,
+                            CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS, -1, 0);
+    if (region == CNG_MAP_FAILED || cng_is_err((long)region)) {
+        cng_dprintf(1, "rwtest fastpath: mmap failed -> FAIL\n");
+        return 1;
+    }
+    memcpy(region, cng_rwtest_fn, fsz);
+    unsigned long pool = (unsigned long)region + 4096;
+    unsigned long used = 0;
+
+    struct cng_tramp_fast saved_fast = cng_g_tramp_fast;
+    int saved_traps_live = cng_g_traps_live;
+    memset(&cng_g_tramp_fast, 0, sizeof cng_g_tramp_fast);
+    cng_g_traps_live = 0;
+
+    int n = cng_rewrite_seg((unsigned long)region, (unsigned long)region + fsz,
+                            0, &rw_all, pool, CNG_TRAMP_POOL, &used);
+    unsigned long tsz = cng_tramp_size();
+    size_t disp_off = (size_t)(cng_svc_tramp_disp - cng_svc_tramp_tpl);
+    if (n == 2) {
+        *(unsigned long *)(pool + disp_off) = (unsigned long)&rw_count_disp;
+        *(unsigned long *)(pool + tsz + disp_off) =
+            (unsigned long)&rw_count_disp;
+    }
+    if (sys_mprotect(region, total, CNG_PROT_READ | CNG_PROT_EXEC) < 0) {
+        sys_munmap(region, total);
+        cng_g_tramp_fast = saved_fast;
+        cng_g_traps_live = saved_traps_live;
+        cng_dprintf(1, "rwtest fastpath: no executable memory -> SKIP\n");
+        return 0;
+    }
+    cng_flush_icache(region, (char *)region + fsz);
+    cng_flush_icache((void *)pool, (void *)(pool + used));
+
+    cng_tramp_fast_init();
+    memset(cng_g_tramp_fast.slow_bits, 0, sizeof cng_g_tramp_fast.slow_bits);
+    cng_g_tramp_fast.slow_bits[__NR_openat >> 6] |= 1ULL << (__NR_openat & 63);
+    cng_g_tramp_fast.synth_fd_base = 0;
+    __atomic_store_n(&cng_g_tramp_fast.active, 1u, __ATOMIC_RELEASE);
+
+    long real = sys_getpid();
+    unsigned long res[9];
+    memset(res, 0, sizeof res);
+    g_rw_disp_calls = 0;
+    cng_g_procstat_synth = 1;
+    long (*fn)(void *, const char *) = (long (*)(void *, const char *))region;
+    long got_fast = fn(res, "/proc/stat");
+    if ((long)res[8] >= 0)
+        sys_close((int)res[8]);
+    unsigned long calls_fast = g_rw_disp_calls;
+    int regs_fast = rw_regs_ok(res);
+
+    /* Simulate ptrace attach: active drops to 0 and both sites dispatch. */
+    cng_tramp_fast_pt(1);
+    int pt_inactive = (__atomic_load_n(&cng_g_tramp_fast.active,
+                                       __ATOMIC_ACQUIRE) == 0);
+    memset(res, 0, sizeof res);
+    g_rw_disp_calls = 0;
+    long got_pt = fn(res, "/proc/stat");
+    if ((long)res[8] >= 0)
+        sys_close((int)res[8]);
+    unsigned long calls_pt = g_rw_disp_calls;
+    int regs_pt = rw_regs_ok(res);
+    sys_munmap(region, total);
+
+    /* Layer 2 AoT static pruning: with cng_g_traps_live=1 and active=1,
+     * mov x8,#172; svc 0 is pruned while mov x8,#56; svc 0 is rewritten. */
+    int pruned = 0;
+    void *reg2 = sys_mmap(0, total, CNG_PROT_READ | CNG_PROT_WRITE,
+                          CNG_MAP_PRIVATE | CNG_MAP_ANONYMOUS, -1, 0);
+    if (reg2 != CNG_MAP_FAILED && !cng_is_err((long)reg2)) {
+        memcpy(reg2, cng_rwtest_fn, fsz);
+        cng_tramp_fast_pt(0);
+        __atomic_store_n(&cng_g_tramp_fast.active, 1u, __ATOMIC_RELEASE);
+        cng_g_traps_live = 1;
+        unsigned long used2 = 0;
+        pruned = cng_rewrite_seg((unsigned long)reg2, (unsigned long)reg2 + fsz,
+                                 0, &rw_all, (unsigned long)reg2 + 4096,
+                                 CNG_TRAMP_POOL, &used2);
+        sys_munmap(reg2, total);
+    }
+
+    cng_g_traps_live = saved_traps_live;
+    cng_g_tramp_fast = saved_fast;
+
+    int ok = (n == 2 && calls_fast == 1 && got_fast == real && regs_fast &&
+              pt_inactive && calls_pt == 2 && got_pt == real && regs_pt &&
+              pruned == 1);
+    cng_dprintf(1,
+                "rwtest fastpath: disp_fast=%lu disp_pt=%lu aot_sites=%d -> "
+                "%s\n",
+                calls_fast, calls_pt, pruned, ok ? "OK" : "FAIL");
+    return !ok;
+}
+
 int cng_cmd_rwtest(int argc, char **argv, char **envp, unsigned long *auxv) {
     (void)argc;
     (void)argv;
@@ -2205,7 +2317,7 @@ int cng_cmd_rwtest(int argc, char **argv, char **envp, unsigned long *auxv) {
     cng_dprintf(1, "rwtest general exit: pid=%ld marker=%lx x12=%lx -> %s\n",
                 (long)g[0], g[1], g[2], gok ? "OK" : "FAIL");
 
-    int sfails = rw_scan_checks() + rw_lazy_checks();
+    int sfails = rw_scan_checks() + rw_lazy_checks() + rw_fastpath_checks();
 
     return (ok && gok && !sfails) ? 0 : 1;
 }
@@ -8527,6 +8639,48 @@ int cng_cmd_bpftest(int argc, char **argv, char **envp, unsigned long *auxv) {
     fails += !structural;
 
     unsigned long gate = (unsigned long)__cng_gate_start;
+
+    /* Exhaustive NR sweep (0..469) + SECCOMP_CACHE eligibility verification:
+     * any non-arg-checked ALLOW syscall must return ALLOW without reading
+     * seccomp_data at >= CNG_SD_IP, and no syscall inside the gate may TRAP. */
+    {
+        int const_allow = 1, gate_safe = 1, max_steps = 0;
+        for (int nr = 0; nr <= 469; nr++) {
+            int is_arg =
+                (nr == __NR_clone || nr == __NR_prctl || nr == __NR_ioctl ||
+                 nr == __NR_mmap || nr == __NR_mprotect || nr == __NR_mremap ||
+                 nr == __NR_ppoll || nr == __NR_pselect6 ||
+                 nr == __NR_epoll_pwait || nr == __NR_epoll_pwait2 ||
+                 nr == __NR_read || nr == __NR_pread64 || nr == __NR_readv ||
+                 nr == __NR_preadv || nr == __NR_preadv2);
+            u32 d[16];
+            int bad = 0, moff = -1, st = 0;
+            bpf_data(d, nr, 0x1000, 0);
+            u32 got = cng_bpf_run_trace(f, n, d, &bad, &moff, &st);
+            if (st > max_steps)
+                max_steps = st;
+            if (bad || (got != CNG_SECCOMP_RET_ALLOW &&
+                        got != CNG_SECCOMP_RET_TRAP &&
+                        got != (CNG_SECCOMP_RET_ERRNO | 38)))
+                const_allow = 0;
+            if (!is_arg && got == CNG_SECCOMP_RET_ALLOW && moff >= CNG_SD_IP)
+                const_allow = 0;
+
+            bad = 0;
+            bpf_data(d, nr, gate, 0);
+            u32 ggot = cng_bpf_run_trace(f, n, d, &bad, 0, 0);
+            if (bad || (ggot != CNG_SECCOMP_RET_ALLOW &&
+                        ggot != (CNG_SECCOMP_RET_ERRNO | 38)))
+                gate_safe = 0;
+        }
+        int cache_ok = const_allow && gate_safe;
+        cng_dprintf(1,
+                    "bpftest seccomp-cache: const_allow=%d gate_safe=%d "
+                    "max_steps=%d -> %s\n",
+                    const_allow, gate_safe, max_steps,
+                    cache_ok ? "OK" : "FAIL");
+        fails += !cache_ok;
+    }
     struct {
         const char *what;
         int nr;

@@ -719,6 +719,8 @@ out=$(run -t bpftest 2>&1); rc=$?
 check "bpftest exit 0" 0 "$rc"
 check_contains "filter is structurally valid (jumps in range, ends in RET)" \
     "jumps_in_range=1 -> OK" "$out"
+check_contains "untrapped syscalls qualify for SECCOMP_CACHE" \
+    "const_allow=1 gate_safe=1 " "$out"
 check_contains "path syscalls trap, others run native" \
     "bpftest openat traps: TRAP -> OK" "$out"
 check_contains "in-gate reissue is allowed (no re-trap)" \

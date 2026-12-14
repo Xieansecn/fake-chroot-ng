@@ -20,8 +20,37 @@
 #ifndef CNG_REWRITE_H
 #define CNG_REWRITE_H
 
-/* Trampoline pool reserved per loaded object (bytes). ~3200 sites at ~160 B. */
+#include <stdint.h>
+
+/* Trampoline pool reserved per loaded object (bytes). ~2300 sites at ~224 B. */
 #define CNG_TRAMP_POOL 0x80000
+
+/* Fast-path bitmap shared between C (seccomp.c / ptrace.c) and tramp.S.
+ * Offsets are ABI to tramp.S:
+ *   +0..63  slow_bits[8] : bit nr == 1 -> must enter cng_tramp_dispatch
+ *   +64     active       : 1 = fast-path live, 0 = force full dispatch
+ *   +68     synth_fd_base: >0 -> read(fd < base) can still take fast exit */
+#define CNG_FAST_WORDS 8 /* 512 syscalls (table ends at 469) */
+
+struct cng_tramp_fast {
+    uint64_t slow_bits[CNG_FAST_WORDS];
+    uint32_t active;
+    uint32_t synth_fd_base;
+};
+
+_Static_assert(__builtin_offsetof(struct cng_tramp_fast, active) == 64,
+               "tramp.S expects active at offset 64");
+_Static_assert(__builtin_offsetof(struct cng_tramp_fast, synth_fd_base) == 68,
+               "tramp.S expects synth_fd_base at offset 68");
+
+extern struct cng_tramp_fast cng_g_tramp_fast;
+
+/* Build slow_bits from the active seccomp policy + cng_blocked[] and enable
+ * the fast path unless CNG_NO_FASTPATH is set or ptrace is active. */
+void cng_tramp_fast_init(void);
+
+/* Enable/disable fast-path dispatch when ptrace becomes active/inactive. */
+void cng_tramp_fast_pt(int on);
 
 /* Executable ranges of one object, as file offsets. Four is what a real ELF
  * has (.init/.plt/.text/.fini, three after contiguous ones are merged); the

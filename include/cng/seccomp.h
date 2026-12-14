@@ -57,6 +57,15 @@ struct sock_fprog {
 uint32_t cng_bpf_run(const struct sock_filter *f, int n, const uint32_t *data,
                      int *bad);
 
+/* Same interpreter, additionally reporting the maximum seccomp_data byte
+ * offset loaded (`*max_off`, -1 if none) and the number of executed BPF
+ * instructions (`*steps`). Used by bpftest to verify Linux 5.11+
+ * SECCOMP_CACHE eligibility (no reads at >= CNG_SD_IP for constant-allow
+ * syscalls). */
+uint32_t cng_bpf_run_trace(const struct sock_filter *f, int n,
+                           const uint32_t *data, int *bad, int *max_off,
+                           int *steps);
+
 /* Would the calling task's filters trap syscall `nr` with arguments `a`,
  * made from the svc whose next instruction is `ip`? Our base filter as it was
  * installed, the tracee's and the tracer's when `traceall`/`tracer` say they

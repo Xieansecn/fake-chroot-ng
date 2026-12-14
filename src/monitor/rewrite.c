@@ -19,7 +19,9 @@ extern char cng_svc_tramp_tpl[];
 extern char cng_svc_tramp_tpl_end[];
 extern char cng_svc_tramp_disp[];
 extern char cng_svc_tramp_ret[];
+extern char cng_svc_tramp_fast[];
 extern char cng_svc_tramp_back[];
+extern char cng_svc_tramp_nzcv_saved[];
 
 #define SVC0_INSN    0xD4000001u /* `svc #0` */
 #define B_OPCODE     0x14000000u /* unconditional branch */
@@ -74,8 +76,10 @@ static char *emit(unsigned long pool, unsigned long cap, unsigned long *used,
     memcpy(slot, cng_svc_tramp_tpl, tsz);
     size_t disp_off = (size_t)(cng_svc_tramp_disp - cng_svc_tramp_tpl);
     size_t ret_off = (size_t)(cng_svc_tramp_ret - cng_svc_tramp_tpl);
+    size_t fast_off = (size_t)(cng_svc_tramp_fast - cng_svc_tramp_tpl);
     *(unsigned long *)(slot + disp_off) = (unsigned long)&cng_tramp_dispatch;
     *(unsigned long *)(slot + ret_off) = ret_site;
+    *(unsigned long *)(slot + fast_off) = (unsigned long)&cng_g_tramp_fast;
     *(uint32_t *)(slot + back_off) = back;
     *used += tsz;
     return slot;
@@ -192,13 +196,25 @@ static int writes_x8(uint32_t w) {
     return 0;
 }
 
+/* Extract the immediate syscall number when the word immediately preceding `a`
+ * is `movz x8/w8, #imm16` (hw=0). Returns 1 on match with *nr_out populated. */
+static int svc_static_nr(unsigned long a, unsigned long floor,
+                         unsigned *nr_out) {
+    if (a < floor + 4)
+        return 0;
+    uint32_t prev = *(uint32_t *)(a - 4);
+    if ((prev & MOVZ_X8_MASK) != MOVZ_X8)
+        return 0;
+    *nr_out = (prev >> 5) & 0xFFFFu;
+    return 1;
+}
+
 /* Is the word at `a` an `svc #0` with `mov x8, #nr` (or w8) in the word before
  * it? Reads `a - 4` and `a`, so the caller keeps both inside the mapping. */
 static int svc_nr(unsigned long a, unsigned long floor, unsigned nr) {
-    if (a < floor + 4 || *(uint32_t *)a != SVC0_INSN)
-        return 0;
-    uint32_t prev = *(uint32_t *)(a - 4);
-    return (prev & MOVZ_X8_MASK) == MOVZ_X8 && ((prev >> 5) & 0xFFFFu) == nr;
+    unsigned got;
+    return *(uint32_t *)a == SVC0_INSN && svc_static_nr(a, floor, &got) &&
+           got == nr;
 }
 
 /* One of the two `svc` of a thread freeing its own stack: unmap the stack it is
@@ -262,6 +278,19 @@ static int scan(unsigned long lo, unsigned long hi, unsigned long floor,
          * always did. */
         if (stack_teardown(a, floor, hi))
             continue;
+
+        /* Layer 2 AoT pruning: when a live seccomp floor is active (capable of
+         * catching any rare CFG join or future ptrace attach) and fast-path
+         * is enabled, leave statically-known untrapped syscalls as native
+         * `svc #0` to avoid both the trampoline instruction cost and pool
+         * consumption. */
+        if (cng_g_traps_live &&
+            __atomic_load_n(&cng_g_tramp_fast.active, __ATOMIC_ACQUIRE)) {
+            unsigned nr;
+            if (svc_static_nr(a, floor, &nr) && nr < CNG_FAST_WORDS * 64 &&
+                !((cng_g_tramp_fast.slow_bits[nr >> 6] >> (nr & 63)) & 1ULL))
+                continue;
+        }
 
         /* No code map: the word is a syscall only if something nearby put a
          * number in x8. Costs the ~3% of real sites that load it from further
@@ -371,7 +400,9 @@ int cng_tramp_unwind(struct cng_uregs *u) {
         return 0;
     const uint32_t *t = (const uint32_t *)cng_svc_tramp_tpl;
     unsigned long code = (unsigned long)(cng_svc_tramp_disp - cng_svc_tramp_tpl);
-    unsigned long clone = (unsigned long)(cng_svc_tramp_clone - cng_svc_tramp_tpl),
+    unsigned long nzcv_saved =
+                      (unsigned long)(cng_svc_tramp_nzcv_saved - cng_svc_tramp_tpl),
+                  clone = (unsigned long)(cng_svc_tramp_clone - cng_svc_tramp_tpl),
                   call = (unsigned long)(cng_svc_tramp_call - cng_svc_tramp_tpl),
                   back = (unsigned long)(cng_svc_tramp_back - cng_svc_tramp_tpl),
                   gen = (unsigned long)(cng_svc_tramp_gen - cng_svc_tramp_tpl),
@@ -417,7 +448,7 @@ int cng_tramp_unwind(struct cng_uregs *u) {
         u->sp += 288;
         u->x[16] = f.x[16];
         u->x[17] = f.x[17];
-        if (o >= 20) /* the clone test has spent the flags */
+        if (o >= nzcv_saved) /* the fast-path / clone tests may have spent nzcv */
             u->pstate = (u->pstate & ~0xF0000000ull) | nzcv;
         if (o >= call - 4) /* `mov x0, sp` is made */
             u->x[0] = f.x[0];

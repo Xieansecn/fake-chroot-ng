@@ -39,20 +39,43 @@
     .global cng_svc_tramp_tpl_end
     .global cng_svc_tramp_disp
     .global cng_svc_tramp_ret
+    .global cng_svc_tramp_fast
     .global cng_svc_tramp_back
     /* Landmarks for a ptrace kick that lands inside a copy, which has to put
      * the thread back to the guest's own state before it can stop it there
      * (cng_tramp_unwind in rewrite.c reads the stages off these). */
+    .global cng_svc_tramp_nzcv_saved
     .global cng_svc_tramp_clone
     .global cng_svc_tramp_call
     .global cng_svc_tramp_gen
     .balign 8
 cng_svc_tramp_tpl:
     sub     sp, sp, #288
-    /* x16/x17 and the flags go in first, because the test below spends them and
-     * every one of the three belongs to the guest.
-     *
-     * A thread's clone must not reach the dispatcher. The child returns from
+    /* x16/x17 and the flags go in first, because the tests below spend them and
+     * every one of the three belongs to the guest. */
+    stp     x16, x17, [sp, #128]
+    mrs     x16, nzcv
+    str     x16,      [sp, #264]
+cng_svc_tramp_nzcv_saved:
+    /* Fast-path bitmap check: skip the full 288-byte save, C dispatch, and
+     * scratch-stack switch for untrapped syscalls (and ordinary read() fds)
+     * whenever fast-path is active and no ptrace session is live. */
+    ldr     x17, cng_svc_tramp_fast
+    ldr     w16, [x17, #64]         /* active */
+    cbz     w16, 3f
+    cmp     w8, #512
+    b.hs    3f
+    lsr     w16, w8, #6             /* word index = nr >> 6 */
+    ldr     x16, [x17, x16, lsl #3] /* slow_bits[word] */
+    lsr     x16, x16, x8            /* bit 0 = slow_bits[nr] (hw mod 64) */
+    tbz     x16, #0, 4f             /* untrapped -> fast exit */
+    cmp     w8, #63                 /* __NR_read? */
+    b.ne    3f
+    ldr     w16, [x17, #68]         /* synth_fd_base */
+    cmp     w0, w16                 /* (uint32_t)fd < synth_fd_base? */
+    b.lo    4f                      /* ordinary fd -> fast exit */
+
+    /* A thread's clone must not reach the dispatcher. The child returns from
      * that call with SP pointing at the stack the guest just allocated for it,
      * where none of these frames exist — it would restore its register file
      * from an empty stack. The seccomp tier never has this problem because the
@@ -65,17 +88,14 @@ cng_svc_tramp_tpl:
      * Before the fix the dispatcher took it and stripped CLONE_VM, which with
      * CLONE_THREAD is what the kernel answers EINVAL to: pthread_create did not
      * work under -R at all. */
-    stp     x16, x17, [sp, #128]
-    mrs     x16, nzcv
-    str     x16,      [sp, #264]
-    cmp     w8, #220                /* __NR_clone (w8: the kernel reads it as an
+3:  cmp     w8, #220                /* __NR_clone (w8: the kernel reads it as an
                                      * int, and so does the filter) */
     b.ne    2f
     tst     x0, #0x100              /* CLONE_VM: a thread, or a vfork */
     b.eq    2f
     tst     x0, #0x4000             /* CLONE_VFORK: the dispatcher converts it */
     b.ne    2f
-    ldr     x16,      [sp, #264]
+4:  ldr     x16,      [sp, #264]
     msr     nzcv, x16
     ldp     x16, x17, [sp, #128]
     add     sp, sp, #288
@@ -149,6 +169,8 @@ cng_svc_tramp_disp:
     .quad   0                       /* patched: &cng_tramp_dispatch */
 cng_svc_tramp_ret:
     .quad   0                       /* patched: return site S+4 */
+cng_svc_tramp_fast:
+    .quad   0                       /* patched: &cng_g_tramp_fast */
 cng_svc_tramp_tpl_end:
     .size cng_svc_tramp_tpl, . - cng_svc_tramp_tpl
 

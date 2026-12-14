@@ -23,6 +23,7 @@
 #include "cng/monitor.h"
 #include "cng/ownmap.h"
 #include "cng/procreg.h"
+#include "cng/rewrite.h"
 #include "cng/ptrace.h"
 #include "cng/rewrite.h"
 #include "cng/rt.h"
@@ -147,6 +148,11 @@ static struct cng_tab g_self = CNG_TAB_INIT(struct pt_self);
  * it is inherited by fork exactly as the seccomp filter and the dispositions
  * are. Every hot-path entry point tests it before touching anything else. */
 static int g_pt_local;
+
+static inline void pt_set_local(int v) {
+    g_pt_local = v;
+    cng_tramp_fast_pt(v);
+}
 
 /* How many of this process's tasks are tracees. Signal dispositions are
  * process-wide, so our handlers may only be taken down when the last of them is
@@ -649,7 +655,7 @@ void cng_pt_note_trap(int tag) {
         s->traceall = 1;
     else
         s->tracer_armed = 1;
-    g_pt_local = 1;
+    pt_set_local(1);
 }
 
 void cng_pt_set_frame(struct cng_uregs *r, struct cng_ucontext *uc) {
@@ -1659,13 +1665,13 @@ void cng_pt_fork_child(struct cng_uregs *r, int event) {
     if (!event || tracer <= 0) {
         /* Not followed: an ordinary untraced process. It still carries the
          * inherited trap-everything filter, which costs time and nothing else. */
-        g_pt_local = 0;
+        pt_set_local(0);
         return;
     }
     s32 me = (s32)sys_getpid();
     struct pt_link *e = pt_claim(me, me);
     if (!e) {
-        g_pt_local = 0;
+        pt_set_local(0);
         return; /* registry full: degrade to untraced */
     }
     __atomic_store_n(&e->options, opts, __ATOMIC_RELAXED);
@@ -1675,12 +1681,12 @@ void cng_pt_fork_child(struct cng_uregs *r, int event) {
     struct pt_self *s = pt_self_get(1);
     if (!s) {
         pt_free(e);
-        g_pt_local = 0;
+        pt_set_local(0);
         return;
     }
     s->link = e;
     s->active = 1;
-    g_pt_local = 1;
+    pt_set_local(1);
     cng_pt_arm_tracee();
     pt_traced_inc();
     /* The initial attach stop the kernel gives an auto-attached child: SIGSTOP
@@ -1968,7 +1974,7 @@ void cng_pt_service_kick(struct cng_ucontext *uc) {
             return;
         s->link = e;
         s->active = 1;
-        g_pt_local = 1;
+        pt_set_local(1);
         /* The frame the kick handler could not record: cng_pt_set_frame keeps
          * it only for a task that already has a slot, and this one got its
          * slot just now. Without it the attach stop had registers but no
@@ -2114,7 +2120,7 @@ static long pt_traceme(void) {
     __atomic_store_n(&g_tab->any_trace, 1, __ATOMIC_RELEASE);
     s->link = e;
     s->active = 1;
-    g_pt_local = 1;
+    pt_set_local(1);
     cng_pt_arm_tracee();
     pt_traced_inc();
     /* Our parent is now a tracer, but it has not called ptrace yet — the whole
@@ -2246,7 +2252,7 @@ long cng_pt_syscall(long req, long pid, u64 addr, u64 data) {
                          __ATOMIC_RELAXED);
         __atomic_store_n(&e->attach_pending, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_tab->any_trace, 1, __ATOMIC_RELEASE);
-        g_pt_local = 1;
+        pt_set_local(1);
         pt_kick_attach(tgid, (s32)pid);
         return 0;
     }
@@ -3029,7 +3035,7 @@ void cng_pt_arm_tracee(void) {
     if (!s || s->traceall)
         return;
     s->traceall = 1;
-    g_pt_local = 1;
+    pt_set_local(1);
     if (!cng_g_sigsys_ready)
         return;
     /* Our base filter traps only the path-bearing set; a tracee must stop on
@@ -3085,7 +3091,7 @@ void cng_pt_arm_tracer(void) {
     struct pt_self *s = pt_self_get(1);
     if (s && !s->tracer_armed) {
         s->tracer_armed = 1;
-        g_pt_local = 1;
+        pt_set_local(1);
         /* A multithreaded tracer (gdb) may wait on a thread other than the one
          * that attached, and a seccomp filter is per-task, so kick the siblings
          * to install it too. Threads created later inherit it. */

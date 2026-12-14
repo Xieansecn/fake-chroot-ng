@@ -550,6 +550,9 @@ void cng_sigsys_body(struct cng_ucontext *uc, cng_siginfo_t *si) {
          * nested SIGSYS, so this keeps nesting to at most once per syscall. */
         if (bnr >= 0 && bnr < CNG_NR_MAX)
             cng_blocked[bnr] = 1;
+        if (bnr >= 0 && bnr < CNG_FAST_WORDS * 64)
+            __atomic_fetch_or(&cng_g_tramp_fast.slow_bits[bnr >> 6],
+                              1ULL << (bnr & 63), __ATOMIC_RELEASE);
         r[0] = (unsigned long long)(long)-ENOSYS;
         return;
     }
@@ -1470,6 +1473,9 @@ int cng_install_monitor(struct cng_fs *fs) {
      * asking it from inside the handler would need nested SIGSYS delivery. */
     cng_uaccess_probe_setup();
     int r = cng_install_seccomp();
+    /* Initialize the -R trampoline fast-path bitmap from the active filter
+     * policy + probe blocklist (even if seccomp install failed, e.g. qemu). */
+    cng_tramp_fast_init();
     /* NO_NEW_PRIVS is now set; on Android that can revoke anon executable memory,
      * so switch the loader to file-backed mapping if so (before the guest execs). */
     cng_loader_check_execmem();

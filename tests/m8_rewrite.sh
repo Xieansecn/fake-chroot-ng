@@ -23,6 +23,15 @@ check_contains "nothing behind a rewritten syscall is spent from the guest's own
 # everything else right, including entering the pc it was handed.
 check_contains "the exit for a tracer-moved pc enters it, with the rest restored" \
     "marker=9a9a x12=c0c -> OK" "$rwout"
+case "$rwout" in
+*"rwtest fastpath: no executable memory"*)
+    skip "trampoline fast-path: no executable memory on this host"
+    ;;
+*)
+    check_contains "trampoline fast-path skips untrapped syscalls, restores on ptrace, and AoT prunes" \
+        "rwtest fastpath: disp_fast=1 disp_pt=2 aot_sites=1 -> OK" "$rwout"
+    ;;
+esac
 
 # The other half of M8: which words may be rewritten at all. A scan matching a
 # bare 0xD4000001 cannot tell an instruction from a data word that equals one,

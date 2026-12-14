@@ -594,6 +594,9 @@ static void help(char **envp) {
                       "socket, which refuses the connection. Test aid: a "
                       "working host always answers, so the refusal has no "
                       "other way to be exercised."},
+        {"CNG_NO_FASTPATH", "Disable the -R trampoline fast-path bitmap and "
+                      "static AoT pruning, forcing every rewritten svc site "
+                      "through the full dispatcher. Test/benchmark aid."},
     };
     static const char *const examples[] = {
         "chroot-ng --probe",

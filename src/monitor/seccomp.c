@@ -7,10 +7,13 @@
  * the SIGSYS handler re-issues translated syscalls without re-trapping); else
  * if the syscall is one of the path-bearing set -> TRAP (SIGSYS); else ALLOW.
  */
+#include "cng/broker.h"
 #include "cng/l2s.h"
 #include "cng/monitor.h"
 #include "cng/procfs.h"
 #include "cng/procreg.h"
+#include "cng/ptrace.h"
+#include "cng/rewrite.h"
 #include "cng/rt.h"
 #include "cng/seccomp.h"
 #include "cng/syscall.h"
@@ -350,437 +353,506 @@ static int view_has_ro(void) {
     return 0;
 }
 
+/* Action classes for the interval-coalesced NR binary decision tree.
+ * Smaller values win on duplicate syscall numbers (ENOSYS > TRAP > ARG). */
+enum {
+    ACT_ENOSYS = 0,
+    ACT_TRAP,
+    ACT_ARG_EPOLL_PWAIT,
+    ACT_ARG_IOCTL,
+    ACT_ARG_READ,
+    ACT_ARG_PSELECT6,
+    ACT_ARG_PPOLL,
+    ACT_ARG_PRCTL,
+    ACT_ARG_MREMAP,
+    ACT_ARG_CLONE,
+    ACT_ARG_MMAP,
+    ACT_ARG_MPROTECT,
+    ACT_ALLOW,
+    ACT_TAIL_TRAP,
+    ACT_COUNT
+};
+
+struct nr_range {
+    uint32_t lo;
+    uint32_t hi;
+    uint8_t act;
+};
+
+struct bpf_fixup {
+    int pc;
+    uint8_t is_jt;
+    uint8_t act;
+};
+
+#define MAX_NR_ENTRIES (NENOSYS + NPATH + NIPC + NID + NROFD + 32)
+#define MAX_BPF_FIXUPS 512
+
+static int collect_nr_ranges(struct nr_range *out, int cap, int has_ro) {
+    struct nr_range raw[MAX_NR_ENTRIES];
+    int m = 0;
+
+    for (int i = 0; i < NENOSYS && m < MAX_NR_ENTRIES; i++) {
+        uint32_t nr = (uint32_t)enosys_syscalls[i];
+        raw[m++] = (struct nr_range){nr, nr, ACT_ENOSYS};
+    }
+
+    int trap_nr[NPATH + NIPC + NID + NROFD + 16];
+    int nt = 0;
+    for (int i = 0; i < NPATH; i++)
+        trap_nr[nt++] = path_syscalls[i];
+    for (int i = 0; i < NIPC; i++)
+        trap_nr[nt++] = ipc_syscalls[i];
+    if (cng_g_fake_id) {
+        for (int i = 0; i < NID; i++)
+            trap_nr[nt++] = id_syscalls[i];
+    } else if (cng_g_setid_deny) {
+        for (int i = 0; i < cng_setid_deny_n; i++)
+            trap_nr[nt++] = cng_setid_deny_nrs[i];
+    }
+    if (has_ro) {
+        for (int i = 0; i < NROFD; i++)
+            trap_nr[nt++] = ro_fd_syscalls[i];
+    }
+    /* fstat / fstatfs: see comments in original cng_build_seccomp. */
+    if (cng_g_l2s || cng_g_fake_id || !cng_g_no_proc)
+        trap_nr[nt++] = __NR_fstat;
+    if (!cng_g_no_proc)
+        trap_nr[nt++] = __NR_fstatfs;
+    /* Hidden-process view by pid: process_vm_* and pidfd_open. */
+    if (!cng_g_no_proc) {
+        trap_nr[nt++] = __NR_process_vm_readv;
+        trap_nr[nt++] = __NR_process_vm_writev;
+        trap_nr[nt++] = __NR_pidfd_open;
+    }
+    /* Signal family by pid when a process registry is active. */
+    if (!cng_g_no_proc && cng_g_procreg_backing != CNG_PROCREG_B_NONE) {
+        trap_nr[nt++] = __NR_kill;
+        trap_nr[nt++] = __NR_tkill;
+        trap_nr[nt++] = __NR_tgkill;
+        trap_nr[nt++] = __NR_rt_sigqueueinfo;
+        trap_nr[nt++] = __NR_rt_tgsigqueueinfo;
+    }
+    /* getdents64: hides l2s, filters /proc, splices -b and /dev nodes. */
+    if (cng_g_l2s || !cng_g_no_proc || !cng_g_no_dev ||
+        (cng_g_fs && cng_g_fs->nbinds > 0))
+        trap_nr[nt++] = __NR_getdents64;
+
+    for (int i = 0; i < nt && m < MAX_NR_ENTRIES; i++) {
+        uint32_t nr = (uint32_t)trap_nr[i];
+        raw[m++] = (struct nr_range){nr, nr, ACT_TRAP};
+    }
+
+    static const struct {
+        int nr;
+        uint8_t act;
+    } arg_entries[] = {
+        {__NR_epoll_pwait, ACT_ARG_EPOLL_PWAIT},
+        {__NR_epoll_pwait2, ACT_ARG_EPOLL_PWAIT},
+        {__NR_ioctl, ACT_ARG_IOCTL},
+        {__NR_pselect6, ACT_ARG_PSELECT6},
+        {__NR_ppoll, ACT_ARG_PPOLL},
+        {__NR_prctl, ACT_ARG_PRCTL},
+        {__NR_mremap, ACT_ARG_MREMAP},
+        {__NR_clone, ACT_ARG_CLONE},
+        {__NR_mmap, ACT_ARG_MMAP},
+        {__NR_mprotect, ACT_ARG_MPROTECT},
+    };
+    for (unsigned i = 0; i < sizeof arg_entries / sizeof arg_entries[0] &&
+                         m < MAX_NR_ENTRIES;
+         i++) {
+        uint32_t nr = (uint32_t)arg_entries[i].nr;
+        raw[m++] = (struct nr_range){nr, nr, arg_entries[i].act};
+    }
+    if (cng_g_synth_fd_base > 0) {
+        static const int read_family[] = {
+            __NR_read, __NR_pread64, __NR_readv, __NR_preadv, __NR_preadv2,
+        };
+        for (unsigned i = 0; i < sizeof read_family / sizeof read_family[0] &&
+                             m < MAX_NR_ENTRIES;
+             i++) {
+            uint32_t nr = (uint32_t)read_family[i];
+            raw[m++] = (struct nr_range){nr, nr, ACT_ARG_READ};
+        }
+    }
+
+    /* Insertion sort by lo ascending, then act ascending (highest priority). */
+    for (int i = 1; i < m; i++) {
+        struct nr_range key = raw[i];
+        int j = i - 1;
+        while (j >= 0 &&
+               (raw[j].lo > key.lo ||
+                (raw[j].lo == key.lo && raw[j].act > key.act))) {
+            raw[j + 1] = raw[j];
+            j--;
+        }
+        raw[j + 1] = key;
+    }
+
+    /* Deduplicate and coalesce contiguous intervals with the same action. */
+    int nranges = 0;
+    for (int i = 0; i < m; i++) {
+        if (nranges > 0 && raw[i].lo == out[nranges - 1].hi)
+            continue; /* duplicate nr: earlier entry had higher priority */
+        if (nranges > 0 && out[nranges - 1].hi + 1 == raw[i].lo &&
+            out[nranges - 1].act == raw[i].act) {
+            out[nranges - 1].hi = raw[i].hi;
+            continue;
+        }
+        if (nranges >= cap)
+            return -1;
+        out[nranges++] = raw[i];
+    }
+    return nranges;
+}
+
+static int tree_size(const struct nr_range *r, int lo, int hi) {
+    if (lo == hi)
+        return r[lo].lo == r[lo].hi ? 1 : 2;
+    int mid = lo + (hi - lo + 1) / 2;
+    return 1 + tree_size(r, lo, mid - 1) + tree_size(r, mid, hi);
+}
+
+static int emit_tree(struct sock_filter *f, int *n, int cap,
+                     const struct nr_range *r, int lo, int hi,
+                     struct bpf_fixup *fix, int *nfix) {
+    if (lo == hi) {
+        if (r[lo].lo == r[lo].hi) {
+            if (*n >= cap || *nfix + 2 > MAX_BPF_FIXUPS)
+                return -1;
+            int pc = (*n)++;
+            f[pc] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, r[lo].lo, 0, 0);
+            fix[(*nfix)++] = (struct bpf_fixup){pc, 1, r[lo].act};
+            fix[(*nfix)++] = (struct bpf_fixup){pc, 0, ACT_ALLOW};
+        } else {
+            if (*n + 2 > cap || *nfix + 3 > MAX_BPF_FIXUPS)
+                return -1;
+            int pc0 = (*n)++;
+            f[pc0] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, r[lo].lo, 0, 0);
+            fix[(*nfix)++] = (struct bpf_fixup){pc0, 0, ACT_ALLOW};
+            int pc1 = (*n)++;
+            f[pc1] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JGT | CNG_BPF_K, r[lo].hi, 0, 0);
+            fix[(*nfix)++] = (struct bpf_fixup){pc1, 1, ACT_ALLOW};
+            fix[(*nfix)++] = (struct bpf_fixup){pc1, 0, r[lo].act};
+        }
+        return 0;
+    }
+
+    int mid = lo + (hi - lo + 1) / 2;
+    int lsz = tree_size(r, lo, mid - 1);
+    if (*n >= cap || lsz < 0 || lsz > 255)
+        return -1;
+    f[(*n)++] = (struct sock_filter)CNG_BPF_JUMP(
+        CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, r[mid].lo, (uint8_t)lsz, 0);
+    if (emit_tree(f, n, cap, r, lo, mid - 1, fix, nfix) < 0)
+        return -1;
+    return emit_tree(f, n, cap, r, mid, hi, fix, nfix);
+}
+
+static int emit_gate_trap(struct sock_filter *f, int *n, int cap,
+                          uint32_t gate_hi, uint32_t gate_lo,
+                          uint32_t gate_end_lo) {
+    if (*n + 7 > cap)
+        return -1;
+    f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_IP + 4);
+    f[(*n)++] = (struct sock_filter)CNG_BPF_JUMP(
+        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, gate_hi, 0, 4);
+    f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_IP);
+    f[(*n)++] = (struct sock_filter)CNG_BPF_JUMP(
+        CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, gate_lo, 0, 2);
+    f[(*n)++] = (struct sock_filter)CNG_BPF_JUMP(
+        CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, gate_end_lo, 1, 0);
+    f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                                CNG_SECCOMP_RET_ALLOW);
+    f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                                CNG_SECCOMP_RET_TRAP);
+    return 0;
+}
+
+static int add_fix(struct bpf_fixup *fix, int *nfix, int pc, uint8_t is_jt,
+                   uint8_t act) {
+    if (*nfix >= MAX_BPF_FIXUPS)
+        return -1;
+    fix[(*nfix)++] = (struct bpf_fixup){pc, is_jt, act};
+    return 0;
+}
+
 int cng_build_seccomp(struct sock_filter *f, int cap) {
+    if (cap < 16)
+        return -1;
     unsigned long gs = (unsigned long)__cng_gate_start;
     unsigned long ge = (unsigned long)__cng_gate_end;
     uint32_t gate_hi = (uint32_t)(gs >> 32);
     uint32_t gate_lo = (uint32_t)gs;
     uint32_t gate_end_lo = (uint32_t)ge;
-
-    /* Build the trapped syscall list (path set + SysV IPC set, plus the id set
-     * when faking, plus the conditional entries below). */
-    int nr[NPATH + NIPC + NID + NROFD + 11];
-    int nsys = 0;
-    for (int i = 0; i < NPATH; i++)
-        nr[nsys++] = path_syscalls[i];
-    for (int i = 0; i < NIPC; i++)
-        nr[nsys++] = ipc_syscalls[i];
-    if (cng_g_fake_id)
-        for (int i = 0; i < NID; i++)
-            nr[nsys++] = id_syscalls[i];
-    /* CNG_SETID_DENY without the id set: the setters it takes as refused are
-     * trapped, which is how Android's filter hands them over — as a SIGSYS
-     * for the dispatcher to answer (cred.c). Fewer than the id set, and only
-     * in its place, so the bound above holds. */
-    else if (cng_g_setid_deny)
-        for (int i = 0; i < cng_setid_deny_n; i++)
-            nr[nsys++] = cng_setid_deny_nrs[i];
     int has_ro = view_has_ro();
-    if (has_ro)
-        for (int i = 0; i < NROFD; i++) {
-            int dup = 0;
-            for (int j = 0; j < nsys && !dup; j++)
-                dup = nr[j] == ro_fd_syscalls[i];
-            if (!dup)
-                nr[nsys++] = ro_fd_syscalls[i];
-        }
-    /* fstat: under -l it must report the emulated st_nlink; under --fake-id it
-     * needs the same ownership remap stat() gets, or stat("f") and
-     * fstat(open("f")) disagree about who owns the very same file — which is
-     * exactly the comparison an installer makes before deciding to chown; and
-     * with the /proc synthesis on, an fd it handed out is a memfd whose own
-     * stat (0777, no links, the content's size, tmpfs) is not the real file's,
-     * which stat() of the path reports. Listed once for whichever applies —
-     * only --no-proc without -l or -u leaves an ordinary fstat untrapped.
-     * fstatfs is the same story for the filesystem behind the fd. */
-    if (cng_g_l2s || cng_g_fake_id || !cng_g_no_proc)
-        nr[nsys++] = __NR_fstat;
-    if (!cng_g_no_proc)
-        nr[nsys++] = __NR_fstatfs;
-    /* The hidden-process view, for the routes to a process that carry no
-     * path: process_vm_readv/writev and pidfd_open name a pid, and the view
-     * has to answer ESRCH for one it hides (dispatch.c). Only while there is
-     * a view — --no-proc hides nothing, and these then run native. */
-    if (!cng_g_no_proc) {
-        nr[nsys++] = __NR_process_vm_readv;
-        nr[nsys++] = __NR_process_vm_writev;
-        nr[nsys++] = __NR_pidfd_open;
-    }
-    /* The signal family names a process by pid too, and its group and
-     * broadcast forms name every process at once (dispatch.c). The view tells
-     * a guest from a host process only through the registry, so without one
-     * these run native rather than refuse every other pid. */
-    if (!cng_g_no_proc && cng_g_procreg_backing != CNG_PROCREG_B_NONE) {
-        nr[nsys++] = __NR_kill;
-        nr[nsys++] = __NR_tkill;
-        nr[nsys++] = __NR_tgkill;
-        nr[nsys++] = __NR_rt_sigqueueinfo;
-        nr[nsys++] = __NR_rt_tgsigqueueinfo;
-    }
-    /* getdents64 does three jobs, and it has to be trapped for any one of them:
-     * it hides the l2s backing files, it filters host processes out of a /proc
-     * listing (what `ls /proc` and `ps` actually read), and it splices in the
-     * entries that exist only as resolution overlays — the -b mount points and
-     * the /dev nodes, which have no dirent of their own. Gating on the first two
-     * alone meant `--no-proc` silently took the third away with it: `ls /` no
-     * longer showed a bind destination and `ls /dev` came back empty, on a real
-     * device, while both still opened by name. Listed once for whichever
-     * applies. */
-    if (cng_g_l2s || !cng_g_no_proc || !cng_g_no_dev ||
-        (cng_g_fs && cng_g_fs->nbinds > 0))
-        nr[nsys++] = __NR_getdents64;
 
-    if (cap < CNG_SECCOMP_MAX_INSNS)
+    struct nr_range ranges[MAX_NR_ENTRIES];
+    int nranges = collect_nr_ranges(ranges, MAX_NR_ENTRIES, has_ro);
+    if (nranges <= 0)
         return -1;
+
+    struct bpf_fixup fix[MAX_BPF_FIXUPS];
+    int nfix = 0;
+    int label_pos[ACT_COUNT];
+    for (int i = 0; i < ACT_COUNT; i++)
+        label_pos[i] = -1;
+
     int n = 0;
 
+    /* Prologue: kill non-AArch64, then immediately load nr and run the
+     * interval binary decision tree BEFORE touching CNG_SD_IP or CNG_SD_ARGS.
+     * That keeps every non-trapped syscall free of IP/arg reads so Linux
+     * 5.11+ SECCOMP_CACHE caches them in its O(1) per-filter bitmap. */
     f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARCH); /* 0 */
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARCH);
     f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_AUDIT_ARCH_AARCH64, 1,
-        0); /* 1: match->3, else->2 */
+        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_AUDIT_ARCH_AARCH64, 1, 0);
     f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
                                               CNG_SECCOMP_RET_KILL_THREAD);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR);
 
-    /* Designed-ENOSYS set (see enosys_syscalls), refused by the kernel itself.
-     * Deliberately ahead of the gate allowlist: the gate exists so our own
-     * re-issued syscalls are not re-trapped, but we never issue any of these, so
-     * exempting them by instruction pointer would only leave a hole. The last
-     * check's jf skips the RET; earlier ones fall through to the next check. */
-    if (NENOSYS > 0) {
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* A = nr */
-        for (int i = 0; i < NENOSYS; i++)
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
-                (uint32_t)enosys_syscalls[i], (uint8_t)(NENOSYS - 1 - i),
-                (uint8_t)(i == NENOSYS - 1 ? 1 : 0));
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_RET | CNG_BPF_K,
-            CNG_SECCOMP_RET_ERRNO | (ENOSYS & CNG_SECCOMP_RET_DATA));
-    }
+    if (emit_tree(f, &n, cap, ranges, 0, nranges - 1, fix, &nfix) < 0)
+        return -1;
 
-    /* Gate allowlist: a syscall issued from inside our own gate is a re-issue
-     * from the handler and must not trap again. Offsets below are relative, so
-     * "-> nr" means the A = nr load that follows this block. */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_IP + 4); /* ip high */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, gate_hi, 0, 4); /* else -> nr */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_IP); /* ip low */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, gate_lo, 0,
-        2); /* >=lo ? -> next : nr */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, gate_end_lo, 1,
-        0); /* >=end ? -> nr : in-gate */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* in-gate allow */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* A = nr */
-
-    /* clone: trap process creation, let thread creation run natively.
-     *  - without CLONE_VM the clone makes a new process, and the parent must
-     *    publish it into the PID registry (procreg) for the /proc view;
-     *  - with CLONE_VFORK (Go's os/exec, posix_spawn) the child shares our
-     *    address space and suspends us until its execve — but our execve is
-     *    emulated in-process, so a shared VM would corrupt the parent; dispatch
-     *    converts it to a real fork.
-     * A thread (CLONE_VM, no CLONE_VFORK) is neither, and runs untrapped.
-     * clone flags are in args[0] (low 32 bits). */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_clone, 0,
-        8); /* 10: nr==clone? no->19 (reload nr) */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS); /* 11: A=flags lo */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_CLONE_VM); /* 12 */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 3,
-        0); /* 13: (flags&VM)==0? yes->17 trap (new process), no->14 */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS); /* 14: reload flags */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_CLONE_VFORK); /* 15 */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 1,
-        0); /* 16: (flags&VFORK)==0? yes->18 allow (thread), no->17 trap */
+    /* Terminal labels immediately following the tree (short jump offsets). */
+    if (n + 2 > cap)
+        return -1;
+    label_pos[ACT_ALLOW] = n;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_TRAP); /* 17 */
+                                              CNG_SECCOMP_RET_ALLOW);
+    label_pos[ACT_ENOSYS] = n;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* 18: plain thread */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* 19: reload A=nr */
+        CNG_BPF_RET | CNG_BPF_K,
+        CNG_SECCOMP_RET_ERRNO | (ENOSYS & CNG_SECCOMP_RET_DATA));
+    label_pos[ACT_TRAP] = n;
+    if (emit_gate_trap(f, &n, cap, gate_hi, gate_lo, gate_end_lo) < 0)
+        return -1;
 
-    /* prctl: four ops are ours, the rest of the syscall is not.
-     *
-     *  - PR_SET_SECCOMP would stack a guest filter over ours (see the note on
-     *    seccomp(2) above), so it has to be refused;
-     *  - PR_GET_SECCOMP would answer 2 — the mode WE installed — and a program
-     *    that checks whether it is already confined would believe it is;
-     *  - the NO_NEW_PRIVS pair reports our own bit, which the guest never asked
-     *    for, and which tells it setuid-on-exec is dead when our emulated execve
-     *    still honors it.
-     *
-     * Everything else prctl does (PR_SET_NAME, PR_SET_VMA, PR_SET_PDEATHSIG, the
-     * capability bounding set) is real process state that works natively and must
-     * not pay for a trap — bionic's allocator calls PR_SET_VMA on every mapping.
-     * The op is a scalar in args[0], so BPF can tell them apart. */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_prctl, 0,
-        7); /* not prctl -> reload nr */
+    /* Arg-checking blocks ordered roughly by lowest nr first so tree jumps
+     * stay compact; every block returns ALLOW directly on miss and jumps to
+     * ACT_TAIL_TRAP (gate check -> ALLOW/TRAP) on match. */
+
+    /* epoll_pwait / epoll_pwait2: trap only when sigmask != NULL (args[4]). */
+    label_pos[ACT_ARG_EPOLL_PWAIT] = n;
+    if (n + 5 > cap)
+        return -1;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS); /* A = op */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_PR_GET_SECCOMP, 4, 0);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_PR_SET_SECCOMP, 3, 0);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_PR_SET_NO_NEW_PRIVS, 2, 0);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, CNG_PR_GET_NO_NEW_PRIVS, 1, 0);
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8 * 4);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* not ours */
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8 * 4 + 4);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_TRAP);
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
+                                              CNG_SECCOMP_RET_ALLOW);
 
-    /* ioctl, for the interface-query band, the terminal requests a libc turns
-     * into a verdict about its terminal (cng_ioctl_tty) -- and, with a :ro
-     * bind in the view, the requests that write the mount
-     * (cng_ioctl_mnt_write). SIOCGIF* answers the same questions the netlink
-     * dumps do and has to agree with them, but the requests arrive on an
-     * ordinary AF_INET socket -- there is no fd range to key on, the way the
-     * synthesized /proc files have. The terminal requests are the ones Android's
-     * policy refuses an app on its pty (tty.c), which only the dispatcher can
-     * answer.
-     * Trapping ioctl wholesale would put every terminal TCGETS and every
-     * driver call through the handler, so the request itself is tested
-     * instead: 0x8910..0x8970 is the SIOCxIF band, which is small enough to
-     * trap whole (the setters land in the dispatcher and are passed straight
-     * through), and each other request is one JEQ after it. Layout, with M the
-     * number of those (the terminal requests, and the mount writers with a
-     * :ro bind):
-     *
-     *   JEQ ioctl        no -> reload nr
-     *   LD  request
-     *   JGE 0x8910       no -> the M checks
-     *   JGT 0x8970       yes -> the M checks, no -> trap
-     *   RET TRAP
-     *   JEQ m[k]         yes -> trap, no -> next; the last: no -> allow
-     *   RET TRAP
-     *   RET ALLOW
-     *   LD  nr */
+    /* ioctl: SIOCxIF band + tty requests + (:ro mount writers). */
+    label_pos[ACT_ARG_IOCTL] = n;
     {
         int nt = cng_ioctl_tty_n;
         int nw = has_ro ? cng_ioctl_mnt_write_n : 0;
         int m = nt + nw;
-        int blk = 4 + m + 1 + 1; /* LD .. RET ALLOW, after the JEQ */
-        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_ioctl, 0,
-            (uint8_t)blk); /* not ioctl -> reload nr */
+        if (n + 4 + m > cap)
+            return -1;
         f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8); /* request */
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8);
         f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, CNG_SIOC_BAND_LO, 0,
-            2); /* below */
-        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JGT | CNG_BPF_K, CNG_SIOC_BAND_HI, 1,
-            0); /* above */
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                                  CNG_SECCOMP_RET_TRAP);
-        for (int k = 0; k < m; k++)
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K, CNG_SIOC_BAND_LO, 0, 1);
+        f[n] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JGT | CNG_BPF_K, CNG_SIOC_BAND_HI, 0, 0);
+        if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+            return -1;
+        for (int k = 0; k < m; k++) {
+            f[n] = (struct sock_filter)CNG_BPF_JUMP(
                 CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
-                k < nt ? cng_ioctl_tty[k] : cng_ioctl_mnt_write[k - nt],
-                (uint8_t)(m - 1 - k), (uint8_t)(k == m - 1 ? 1 : 0));
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                                  CNG_SECCOMP_RET_TRAP);
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* neither */
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
-    }
-
-    /* mmap, for the executable file-mapping band only. A .so on a true noexec
-     * mount cannot be mapped PROT_EXEC from its file at all, and it is the
-     * guest's OWN ld.so that asks — chroot-ng's loader never does, since it
-     * preads its images into anonymous memory, which is the whole noexec
-     * defeat. Without this trap a dynamic guest dies in its interpreter before
-     * main; with it the dispatcher serves the mapping from anonymous memory
-     * instead (execmap.c).
-     *
-     * Trapping mmap wholesale would put every anonymous allocation a guest
-     * makes through the handler, so the arguments are tested instead: prot
-     * carries PROT_EXEC (args[2]) and flags do not carry MAP_ANONYMOUS
-     * (args[3]). Both are scalars, so BPF can read them, and the pair is rare
-     * — a handful per dlopen. */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_mmap, 0,
-        8); /* not mmap -> reload nr */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 16); /* A = prot */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_PROT_EXEC);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 4, 0); /* no EXEC -> allow */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 24); /* A = flags */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_MAP_ANONYMOUS);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 0,
-        1); /* file-backed -> trap, anonymous -> allow */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_TRAP);
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* not the band */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
-
-    /* mprotect, only when it asks for PROT_EXEC. Where SELinux is enforcing, the
-     * kernel judges such a call with the *whole* VMA the range lies in — before
-     * the VMA is split to the range — and if that VMA holds the caller's stack
-     * pointer it is an attempt to make a stack executable, which an Android app
-     * domain is not granted (EACCES, "execstack"). Adjacent anonymous mappings
-     * with equal permissions are one VMA, and a thread's stack is exactly such a
-     * mapping, so a page the guest maps beside its own stack and then makes
-     * RWX is refused for reasons that have nothing to do with the page. The JVM
-     * does precisely this at startup (a one-page RWX probe, os::init_2) and
-     * exits with "Failed to mark memory page as executable"; bionic escapes it
-     * only because it names its stacks, which keeps them out of any merge.
-     *
-     * The call is therefore made by the dispatcher, from the scratch stack — a
-     * mapping of ours that is never part of a guest's VMA (see scr_mmap).
-     * Only PROT_EXEC is tested: a mprotect without it cannot reach the check
-     * and stays untrapped, and one with it is a JIT or a loader making code,
-     * rare enough that the signal costs nothing measurable. */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_mprotect, 0,
-        5); /* not mprotect -> reload nr */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 16); /* A = prot */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_PROT_EXEC);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 1,
-        0); /* no EXEC -> allow, EXEC -> trap */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_TRAP);
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* no PROT_EXEC */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
-
-    /* mremap, only with MREMAP_DONTUNMAP (args[3]): the move that leaves the
-     * old range mapped, where a copy the loader made of an image reads back
-     * zeroes and the file mapping it stands in for reads back the file
-     * (execmap.c). Every other mremap — realloc growing a large block — stays
-     * off the handler, and DONTUNMAP itself is rare: V8 moving its builtins,
-     * a garbage collector's userfaultfd compaction. */
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)__NR_mremap, 0,
-        5); /* not mremap -> reload nr */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 24); /* A = flags */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_MREMAP_DONTUNMAP);
-    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 1,
-        0); /* no DONTUNMAP -> allow, DONTUNMAP -> trap */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_TRAP);
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW); /* no DONTUNMAP */
-    f[n++] = (struct sock_filter)CNG_BPF_STMT(
-        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
-
-    /* The mask-taking waits (see the note in path_syscalls): trapped only
-     * when the sigset argument is non-NULL. It is a pointer, so both halves
-     * are tested. Offsets: for each, "not this nr" skips the whole block;
-     * a zero low word goes on to test the high word; a zero high word allows;
-     * anything else traps. */
-    {
-        static const struct {
-            int nr;
-            int arg;
-        } waits[] = {
-            {__NR_ppoll, 3},
-            {__NR_pselect6, 5},
-            {__NR_epoll_pwait, 4},
-            {__NR_epoll_pwait2, 4},
-        };
-        for (unsigned w = 0; w < sizeof waits / sizeof waits[0]; w++) {
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)waits[w].nr,
-                0, 6); /* not this one -> reload nr */
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
-                CNG_SD_ARGS + 8 * waits[w].arg); /* A = arg lo */
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 0,
-                2); /* lo != 0 -> trap */
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS,
-                CNG_SD_ARGS + 8 * waits[w].arg + 4); /* A = arg hi */
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 1,
-                0); /* hi == 0 -> allow (NULL mask) */
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_TRAP);
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_RET | CNG_BPF_K, CNG_SECCOMP_RET_ALLOW);
-            f[n++] = (struct sock_filter)CNG_BPF_STMT(
-                CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload */
+                k < nt ? cng_ioctl_tty[k] : cng_ioctl_mnt_write[k - nt], 0, 0);
+            if (add_fix(fix, &nfix, n++, 1, ACT_TAIL_TRAP) < 0)
+                return -1;
         }
-    }
-
-    /* Synthesized-file refresh: a read on one of the high fds reserved for the
-     * time-varying /proc files (loadavg, uptime, stat) must reach the
-     * dispatcher, which regenerates the content when the read starts at offset
-     * 0 — otherwise top and vmstat, which lseek(0)+reread a held fd, would show
-     * frozen numbers. The whole read family is covered (read, readv, pread64,
-     * preadv, preadv2), matching the refresh hooks arm64chroot applies.
-     * Filtering on "fd >= base" keeps every ordinary read untrapped; a guest
-     * fd that happens to land in the range is simply re-issued. The kernel
-     * truncates the fd argument to 32 bits, so the low word is exactly what it
-     * will use. */
-    if (cng_g_synth_fd_base > 0) {
-        static const int read_family[] = {
-            __NR_read, __NR_pread64, __NR_readv, __NR_preadv,
-            __NR_preadv2,
-        };
-        int nrf = (int)(sizeof read_family / sizeof read_family[0]);
-        for (int i = 0; i < nrf; i++)
-            f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
-                (uint32_t)read_family[i], (uint8_t)(nrf - 1 - i),
-                /* last check: no-> skip fd test, trap, allow -> reload */
-                (uint8_t)(i == nrf - 1 ? 4 : 0));
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS); /* A=fd lo */
-        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K,
-            (uint32_t)cng_g_synth_fd_base, 0, 1); /* fd>=base? yes->trap */
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                                  CNG_SECCOMP_RET_TRAP);
         f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
                                                   CNG_SECCOMP_RET_ALLOW);
-        f[n++] = (struct sock_filter)CNG_BPF_STMT(
-            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_NR); /* reload A=nr */
     }
 
-    /* nsys checks; TRAP at the tail. */
-    for (int i = 0; i < nsys; i++)
-        f[n++] = (struct sock_filter)CNG_BPF_JUMP(
-            CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, (uint32_t)nr[i],
-            (uint8_t)(nsys - i), 0);
+    /* read family: trap only when (uint32_t)fd >= cng_g_synth_fd_base. */
+    if (cng_g_synth_fd_base > 0) {
+        label_pos[ACT_ARG_READ] = n;
+        if (n + 3 > cap)
+            return -1;
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(
+            CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS);
+        f[n] = (struct sock_filter)CNG_BPF_JUMP(
+            CNG_BPF_JMP | CNG_BPF_JGE | CNG_BPF_K,
+            (uint32_t)cng_g_synth_fd_base, 0, 0);
+        if (add_fix(fix, &nfix, n++, 1, ACT_TAIL_TRAP) < 0)
+            return -1;
+        f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                                  CNG_SECCOMP_RET_ALLOW);
+    }
+
+    /* pselect6: trap only when sigmask pair pointer != NULL (args[5]). */
+    label_pos[ACT_ARG_PSELECT6] = n;
+    if (n + 5 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8 * 5);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8 * 5 + 4);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_ALLOW); /* dflt */
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* ppoll: trap only when sigmask != NULL (args[3]). */
+    label_pos[ACT_ARG_PPOLL] = n;
+    if (n + 5 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8 * 3);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 8 * 3 + 4);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
     f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                              CNG_SECCOMP_RET_TRAP);
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* prctl: trap only the seccomp / no_new_privs ops in args[0]. */
+    label_pos[ACT_ARG_PRCTL] = n;
+    if (n + 6 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS);
+    {
+        static const uint32_t prctl_ops[] = {
+            CNG_PR_GET_SECCOMP,
+            CNG_PR_SET_SECCOMP,
+            CNG_PR_SET_NO_NEW_PRIVS,
+            CNG_PR_GET_NO_NEW_PRIVS,
+        };
+        for (unsigned k = 0; k < sizeof prctl_ops / sizeof prctl_ops[0]; k++) {
+            f[n] = (struct sock_filter)CNG_BPF_JUMP(
+                CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, prctl_ops[k], 0, 0);
+            if (add_fix(fix, &nfix, n++, 1, ACT_TAIL_TRAP) < 0)
+                return -1;
+        }
+    }
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* mremap: trap only MREMAP_DONTUNMAP in flags (args[3]). */
+    label_pos[ACT_ARG_MREMAP] = n;
+    if (n + 4 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 24);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_MREMAP_DONTUNMAP);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* clone: trap process creation (!CLONE_VM) or CLONE_VFORK; allow threads. */
+    label_pos[ACT_ARG_CLONE] = n;
+    if (n + 7 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_CLONE_VM);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 1, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_CLONE_VFORK);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* mmap: trap only PROT_EXEC && !MAP_ANONYMOUS. */
+    label_pos[ACT_ARG_MMAP] = n;
+    if (n + 7 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 16);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_PROT_EXEC);
+    f[n++] = (struct sock_filter)CNG_BPF_JUMP(
+        CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K, 0, 3, 0); /* no EXEC -> RET ALLOW */
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 24);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_MAP_ANONYMOUS);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 1, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* mprotect: trap only PROT_EXEC (args[2]). */
+    label_pos[ACT_ARG_MPROTECT] = n;
+    if (n + 4 > cap)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS, CNG_SD_ARGS + 16);
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(
+        CNG_BPF_ALU | CNG_BPF_AND | CNG_BPF_K, CNG_PROT_EXEC);
+    f[n] = (struct sock_filter)CNG_BPF_JUMP(CNG_BPF_JMP | CNG_BPF_JEQ | CNG_BPF_K,
+                                            0, 0, 0);
+    if (add_fix(fix, &nfix, n++, 0, ACT_TAIL_TRAP) < 0)
+        return -1;
+    f[n++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
+                                              CNG_SECCOMP_RET_ALLOW);
+
+    /* Shared gate check tail for all Arg-Check matches. */
+    label_pos[ACT_TAIL_TRAP] = n;
+    if (emit_gate_trap(f, &n, cap, gate_hi, gate_lo, gate_end_lo) < 0)
+        return -1;
+
+    /* Resolve every forward branch and enforce the cBPF u8 offset limit. */
+    for (int i = 0; i < nfix; i++) {
+        int pc = fix[i].pc;
+        int tgt = label_pos[fix[i].act];
+        int off = tgt - (pc + 1);
+        if (tgt < 0 || off < 0 || off > 255)
+            return -1;
+        if (fix[i].is_jt)
+            f[pc].jt = (uint8_t)off;
+        else
+            f[pc].jf = (uint8_t)off;
+    }
 
     return n;
 }
@@ -946,17 +1018,83 @@ int cng_install_seccomp(void) {
     return (int)r;
 }
 
-uint32_t cng_bpf_run(const struct sock_filter *f, int n, const uint32_t *data,
-                     int *bad) {
+struct cng_tramp_fast cng_g_tramp_fast;
+static int g_fast_enabled;
+static int g_fast_pt;
+
+static void fast_set_nr(unsigned nr) {
+    if (nr < CNG_FAST_WORDS * 64)
+        cng_g_tramp_fast.slow_bits[nr >> 6] |= 1ULL << (nr & 63);
+}
+
+void cng_tramp_fast_init(void) {
+    struct nr_range ranges[MAX_NR_ENTRIES];
+    int nranges = collect_nr_ranges(ranges, MAX_NR_ENTRIES, view_has_ro());
+    for (int i = 0; i < CNG_FAST_WORDS; i++)
+        cng_g_tramp_fast.slow_bits[i] = 0;
+    if (nranges > 0) {
+        for (int i = 0; i < nranges; i++)
+            for (uint32_t nr = ranges[i].lo; nr <= ranges[i].hi; nr++)
+                fast_set_nr(nr);
+    } else {
+        /* Should never happen; conservatively mark all slow if collection fails. */
+        for (int i = 0; i < CNG_FAST_WORDS; i++)
+            cng_g_tramp_fast.slow_bits[i] = ~0ULL;
+    }
+    /* Ambient Android-blocked syscalls must reach dispatch so it emulates them
+     * instead of letting a raw svc hit the host filter. */
+    for (int nr = 0; nr < CNG_NR_MAX && nr < CNG_FAST_WORDS * 64; nr++)
+        if (cng_blocked[nr])
+            fast_set_nr((unsigned)nr);
+    /* Thread/process exits release the per-thread scratch stack slot inside
+     * tramp_body before executing the syscall. */
+    fast_set_nr(__NR_exit);
+    fast_set_nr(__NR_exit_group);
+    /* On the -R tier, wait4/waitid must enter dispatch -> cng_pt_wait_native
+     * (cng_wait_unless) so a child's PTRACE_TRACEME kick can wake a parent
+     * already sleeping in wait. */
+    if (!cng_g_no_ptrace) {
+        fast_set_nr(__NR_wait4);
+        fast_set_nr(__NR_waitid);
+    }
+
+    cng_g_tramp_fast.synth_fd_base =
+        cng_g_synth_fd_base > 0 ? (uint32_t)cng_g_synth_fd_base : 0u;
+
+    int en = cng_broker_env("CNG_NO_FASTPATH") ? 0 : 1;
+    __atomic_store_n(&g_fast_enabled, en, __ATOMIC_RELEASE);
+    uint32_t act =
+        (en && !__atomic_load_n(&g_fast_pt, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+    __atomic_store_n(&cng_g_tramp_fast.active, act, __ATOMIC_RELEASE);
+}
+
+void cng_tramp_fast_pt(int on) {
+    __atomic_store_n(&g_fast_pt, on ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t act =
+        (!on && __atomic_load_n(&g_fast_enabled, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+    __atomic_store_n(&cng_g_tramp_fast.active, act, __ATOMIC_RELEASE);
+}
+
+uint32_t cng_bpf_run_trace(const struct sock_filter *f, int n,
+                           const uint32_t *data, int *bad, int *max_off,
+                           int *steps) {
     uint32_t A = 0;
+    int moff = -1, st = 0;
     for (int pc = 0; pc < n;) {
         const struct sock_filter *i = &f[pc];
+        st++;
         switch (i->code) {
         case CNG_BPF_LD | CNG_BPF_W | CNG_BPF_ABS:
             if (i->k & 3 || i->k >= 64) { /* seccomp_data is 64 bytes */
                 *bad = 1;
+                if (max_off)
+                    *max_off = moff;
+                if (steps)
+                    *steps = st;
                 return 0;
             }
+            if ((int)i->k > moff)
+                moff = (int)i->k;
             A = data[i->k / 4];
             pc++;
             break;
@@ -974,18 +1112,39 @@ uint32_t cng_bpf_run(const struct sock_filter *f, int n, const uint32_t *data,
             pc += 1 + (A > i->k ? i->jt : i->jf);
             break;
         case CNG_BPF_RET | CNG_BPF_K:
+            if (max_off)
+                *max_off = moff;
+            if (steps)
+                *steps = st;
             return i->k;
         default:
             *bad = 1; /* an opcode this interpreter does not model */
+            if (max_off)
+                *max_off = moff;
+            if (steps)
+                *steps = st;
             return 0;
         }
         if (pc < 0 || pc >= n) { /* fell off the end: the kernel rejects this */
             *bad = 1;
+            if (max_off)
+                *max_off = moff;
+            if (steps)
+                *steps = st;
             return 0;
         }
     }
     *bad = 1;
+    if (max_off)
+        *max_off = moff;
+    if (steps)
+        *steps = st;
     return 0;
+}
+
+uint32_t cng_bpf_run(const struct sock_filter *f, int n, const uint32_t *data,
+                     int *bad) {
+    return cng_bpf_run_trace(f, n, data, bad, 0, 0);
 }
 
 /* The kernel runs every filter stacked on a task and takes the most
