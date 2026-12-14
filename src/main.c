@@ -27,6 +27,7 @@
 #include "cng/syscall.h"
 #include "cng/uapi.h"
 #include "cng/unixsock.h"
+#include "cng/usernotif.h"
 
 
 /* --- the run + probe + self-test entry points (own translation units) ----- */
@@ -76,6 +77,7 @@ int cng_cmd_faulttest(int argc, char **argv, char **envp, unsigned long *auxv);
 int cng_cmd_prctltest(int argc, char **argv, char **envp, unsigned long *auxv);
 int cng_cmd_selfproc(int argc, char **argv, char **envp, unsigned long *auxv);
 int cng_cmd_rttest(int argc, char **argv, char **envp, unsigned long *auxv);
+int cng_cmd_unotiftest(int argc, char **argv, char **envp, unsigned long *auxv);
 
 /* Internal self-tests, exposed via `-t/--test NAME`. Hidden from --help; the
  * argument that would be a <rootfs> can never begin with '-', so there is no
@@ -110,6 +112,7 @@ static const struct test_entry g_tests[] = {
     {"prctltest", cng_cmd_prctltest}, {"selfproc", cng_cmd_selfproc},
     {"tabtest", cng_cmd_tabtest},     {"lazytest", cng_cmd_lazytest},
     {"pintest", cng_cmd_pintest},     {"rttest", cng_cmd_rttest},
+    {"unotiftest", cng_cmd_unotiftest},
 };
 
 static int dispatch_test(const char *name, int argc, char **argv, char **envp,
@@ -431,6 +434,10 @@ static void help(char **envp) {
         {"-F, --file-backed", "Force file-backed segment mapping. Auto-selected "
                       "when anonymous executable memory is denied (Android "
                       "no-new-privs / execmem); this forces it unconditionally."},
+        {"-N, --user-notif", "Experimental (Linux >= 5.0): handle path and "
+                      "fd syscalls out-of-process via seccomp RET_USER_NOTIF "
+                      "and NOTIF_ADDFD supervisor, falling back cleanly to "
+                      "SIGSYS when unavailable."},
         {"    --share-abstract-sockets", "Do not isolate abstract-namespace "
                       "AF_UNIX sockets per rootfs; share the host's global "
                       "abstract namespace. By default a short per-rootfs tag is "
@@ -597,6 +604,9 @@ static void help(char **envp) {
         {"CNG_NO_FASTPATH", "Disable the -R trampoline fast-path bitmap and "
                       "static AoT pruning, forcing every rewritten svc site "
                       "through the full dispatcher. Test/benchmark aid."},
+        {"CNG_USER_NOTIF", "Same as -N / --user-notif: enable the experimental "
+                      "out-of-process SECCOMP_RET_USER_NOTIF supervisor when "
+                      "non-empty and non-zero."},
     };
     static const char *const examples[] = {
         "chroot-ng --probe",
@@ -901,6 +911,9 @@ int cng_main(int argc, char **argv, char **envp, unsigned long *auxv) {
             } else if (!strcmp(n, "file-backed")) {
                 if (val) return err_noval(arg);
                 cng_g_loader_file = 1;
+            } else if (!strcmp(n, "user-notif")) {
+                if (val) return err_noval(arg);
+                cng_g_user_notif = 1;
             } else if (!strcmp(n, "no-proc")) {
                 if (val) return err_noval(arg);
                 cng_g_no_proc = 1;
@@ -974,6 +987,7 @@ int cng_main(int argc, char **argv, char **envp, unsigned long *auxv) {
                 else if (c == 'l') { cng_g_l2s = 1; }
                 else if (c == 'R') { cng_g_rewrite = 1; }
                 else if (c == 'F') { cng_g_loader_file = 1; }
+                else if (c == 'N') { cng_g_user_notif = 1; }
                 else if (c == 'b') {
                     char *spec = *p ? p : (i + 1 < argc ? argv[++i] : 0);
                     if (!spec) return err_needarg("-b");

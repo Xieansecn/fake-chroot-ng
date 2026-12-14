@@ -182,12 +182,60 @@ struct cng_prctl_mm_map {
 /* seccomp */
 #define CNG_SECCOMP_MODE_FILTER      2
 #define CNG_SECCOMP_SET_MODE_FILTER  1
+#define CNG_SECCOMP_GET_NOTIF_SIZES  3
+#define CNG_SECCOMP_FILTER_FLAG_NEW_LISTENER (1UL << 3)
 #define CNG_SECCOMP_RET_KILL_THREAD  0x00000000U
 #define CNG_SECCOMP_RET_TRAP         0x00030000U
 #define CNG_SECCOMP_RET_ERRNO        0x00050000U
 #define CNG_SECCOMP_RET_TRACE        0x7ff00000U
+#define CNG_SECCOMP_RET_USER_NOTIF   0x7fc00000U
 #define CNG_SECCOMP_RET_ALLOW        0x7fff0000U
 #define CNG_SECCOMP_RET_DATA         0x0000ffffU
+
+#define CNG_SECCOMP_USER_NOTIF_FLAG_CONTINUE (1U << 0)
+#define CNG_SECCOMP_ADDFD_FLAG_SETFD         (1U << 0)
+#define CNG_SECCOMP_ADDFD_FLAG_SEND          (1U << 1)
+
+/* _IOWR('!', 0..3, ...) — identical across arm64 and x86_64 generic ioctl ABI */
+#define CNG_SECCOMP_IOCTL_NOTIF_RECV     0xc0502100U
+#define CNG_SECCOMP_IOCTL_NOTIF_SEND     0xc0182101U
+#define CNG_SECCOMP_IOCTL_NOTIF_ID_VALID 0x40082102U
+#define CNG_SECCOMP_IOCTL_NOTIF_ADDFD    0x40182103U
+
+struct cng_seccomp_notif_sizes {
+    unsigned short seccomp_notif;
+    unsigned short seccomp_notif_resp;
+    unsigned short seccomp_data;
+};
+
+struct cng_seccomp_data {
+    int nr;
+    unsigned arch;
+    unsigned long long instruction_pointer;
+    unsigned long long args[6];
+};
+
+struct cng_seccomp_notif {
+    unsigned long long id;
+    unsigned pid;
+    unsigned flags;
+    struct cng_seccomp_data data;
+};
+
+struct cng_seccomp_notif_resp {
+    unsigned long long id;
+    long long val;
+    int error;
+    unsigned flags;
+};
+
+struct cng_seccomp_notif_addfd {
+    unsigned long long id;
+    unsigned flags;
+    unsigned srcfd;
+    unsigned newfd;
+    unsigned newfd_flags;
+};
 
 /* AArch64 seccomp arch token (AUDIT_ARCH_AARCH64) */
 #define CNG_AUDIT_ARCH_AARCH64  0xc00000b7U

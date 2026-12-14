@@ -13,6 +13,7 @@
 #include "cng/seccomp.h"
 #include "cng/syscall.h"
 #include "cng/uapi.h"
+#include "cng/usernotif.h"
 
 /* ---- small local UAPI structs ---------------------------------------- */
 
@@ -218,6 +219,21 @@ int cng_cmd_probe(int argc, char **argv, char **envp, unsigned long *auxv) {
         else
             cng_puts(1, "  filter test         inert (expected under qemu-user)\n");
     }
+
+    /* user_notif (M10, optional on kernel >= 5.0) */
+    hr();
+    cng_puts(1, "user_notif (M10, kernel >= 5.0):\n");
+    struct cng_seccomp_notif_sizes nsz;
+    int o2_in_root = 0;
+    int un_rc = cng_usernotif_probe(&nsz, &o2_in_root);
+    cng_dprintf(1, "  GET_NOTIF_SIZES     notif=%u resp=%u data=%u\n",
+                nsz.seccomp_notif, nsz.seccomp_notif_resp, nsz.seccomp_data);
+    if (un_rc == 0)
+        cng_dprintf(1, "  NEW_LISTENER/ADDFD  WORKS (openat2 RESOLVE_IN_ROOT=%s)\n",
+                    o2_in_root ? "yes" : "no");
+    else
+        cng_dprintf(1, "  NEW_LISTENER/ADDFD  unavailable (errno %d)\n",
+                    -un_rc);
 
     /* execmem */
     hr();

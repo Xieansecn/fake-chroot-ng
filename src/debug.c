@@ -28,6 +28,7 @@
 #include "cng/syscall.h"
 #include "cng/uapi.h"
 #include "cng/ucontext.h"
+#include "cng/usernotif.h"
 
 /* aarch64 struct stat accessors (for _l2stest). */
 #define ST_INO(b)   (*(unsigned long long *)((char *)(b) + 8))
@@ -11936,5 +11937,114 @@ int cng_cmd_rttest(int argc, char **argv, char **envp, unsigned long *auxv) {
     }
 
     cng_dprintf(1, "rttest: %d failure(s)\n", fails);
+    return fails ? 1 : 0;
+}
+
+int cng_cmd_unotiftest(int argc, char **argv, char **envp,
+                       unsigned long *auxv) {
+    (void)argc;
+    (void)argv;
+    (void)envp;
+    (void)auxv;
+    int fails = 0;
+
+    int saved_un = cng_g_user_notif;
+    int saved_l2s = cng_g_l2s;
+    int saved_fid = cng_g_fake_id;
+    cng_g_user_notif = 1;
+    cng_g_l2s = 0;
+    cng_g_fake_id = 0;
+
+    struct sock_filter f[CNG_SECCOMP_MAX_INSNS];
+    int n = cng_build_seccomp(f, (int)(sizeof f / sizeof f[0]));
+    unsigned long gate = (unsigned long)__cng_gate_start;
+
+    int build_ok = (n > 0 && n <= CNG_SECCOMP_MAX_INSNS);
+    cng_dprintf(1, "unotiftest bpf-build: insns=%d/%d -> %s\n", n,
+                CNG_SECCOMP_MAX_INSNS, build_ok ? "OK" : "FAIL");
+    fails += !build_ok;
+
+    if (build_ok) {
+        static const struct {
+            const char *what;
+            int nr;
+            unsigned long ip;
+            u32 want;
+        } cases[] = {
+            {"openat -> USER_NOTIF", __NR_openat, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"uname -> USER_NOTIF", __NR_uname, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"newfstatat -> USER_NOTIF", __NR_newfstatat, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"statx -> USER_NOTIF", __NR_statx, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"faccessat -> USER_NOTIF", __NR_faccessat, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"mkdirat -> USER_NOTIF", __NR_mkdirat, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"unlinkat -> USER_NOTIF", __NR_unlinkat, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"symlinkat -> USER_NOTIF", __NR_symlinkat, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"renameat2 -> USER_NOTIF", __NR_renameat2, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"statfs -> USER_NOTIF", __NR_statfs, 0x1000,
+             CNG_SECCOMP_RET_USER_NOTIF},
+            {"execve stays TRAP", __NR_execve, 0x1000, CNG_SECCOMP_RET_TRAP},
+            {"chroot stays TRAP", __NR_chroot, 0x1000, CNG_SECCOMP_RET_TRAP},
+            {"io_uring_setup stays ENOSYS", __NR_io_uring_setup, 0x1000,
+             CNG_SECCOMP_RET_ERRNO | 38},
+            {"getpid stays ALLOW", __NR_getpid, 0x1000, CNG_SECCOMP_RET_ALLOW},
+            {"write stays ALLOW", __NR_write, 0x1000, CNG_SECCOMP_RET_ALLOW},
+        };
+        for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            u32 d[16];
+            int bad = 0, moff = -1, st = 0;
+            bpf_data(d, cases[k].nr, cases[k].ip, 0);
+            u32 got = cng_bpf_run_trace(f, n, d, &bad, &moff, &st);
+            int ok = !bad && got == cases[k].want;
+            if (cases[k].want == CNG_SECCOMP_RET_ALLOW && moff >= CNG_SD_IP)
+                ok = 0;
+            cng_dprintf(1, "unotiftest %s: -> %s\n", cases[k].what,
+                        ok ? "OK" : "FAIL");
+            fails += !ok;
+
+            if (cases[k].want == CNG_SECCOMP_RET_USER_NOTIF) {
+                bad = 0;
+                bpf_data(d, cases[k].nr, gate, 0);
+                u32 ggot = cng_bpf_run(f, n, d, &bad);
+                int gok = !bad && ggot == CNG_SECCOMP_RET_ALLOW;
+                if (!gok) {
+                    cng_dprintf(1, "unotiftest in-gate %s: -> FAIL\n",
+                                cases[k].what);
+                    fails++;
+                }
+            }
+        }
+    }
+
+    cng_g_user_notif = saved_un;
+    cng_g_l2s = saved_l2s;
+    cng_g_fake_id = saved_fid;
+
+    struct cng_seccomp_notif_sizes nsz;
+    int o2_in_root = 0;
+    int pr = cng_usernotif_probe(&nsz, &o2_in_root);
+    if (pr == 0) {
+        cng_dprintf(1,
+                    "unotiftest kernel-roundtrip: notif=%u resp=%u data=%u "
+                    "openat2_in_root=%d -> OK\n",
+                    nsz.seccomp_notif, nsz.seccomp_notif_resp, nsz.seccomp_data,
+                    o2_in_root);
+    } else if (pr == -ENOSYS || pr == -EINVAL || pr == -EACCES ||
+               pr == -EPERM) {
+        cng_dprintf(1, "unotiftest kernel-roundtrip: errno=%d -> SKIP\n", -pr);
+    } else {
+        cng_dprintf(1, "unotiftest kernel-roundtrip: errno=%d -> FAIL\n", -pr);
+        fails++;
+    }
+
+    cng_dprintf(1, "unotiftest: %d failure(s)\n", fails);
     return fails ? 1 : 0;
 }

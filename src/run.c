@@ -43,6 +43,7 @@
 #include "cng/syscall.h"
 #include "cng/tty.h"
 #include "cng/uapi.h"
+#include "cng/usernotif.h"
 
 static struct cng_fs g_fs; /* static: the monitor keeps a pointer after we jump */
 
@@ -290,6 +291,10 @@ int cng_run(const char *rootfs, const char *libprefix, const char *workdir,
         if (!strncmp(*e, "CNG_MM_MAP_DENY=", 16) && (*e)[16] != '\0' &&
             (*e)[16] != '0')
             cng_g_mm_map_deny = 1;
+        /* CNG_USER_NOTIF=1 enables the experimental M10 user_notif supervisor. */
+        if (!strncmp(*e, "CNG_USER_NOTIF=", 15) && (*e)[15] != '\0' &&
+            (*e)[15] != '0')
+            cng_g_user_notif = 1;
     }
     /* Stamp the build: this tree is copied to test devices by hand, so a trace
      * has to be able to say whether it came from the build you just made. */
@@ -524,7 +529,7 @@ int cng_run(const char *rootfs, const char *libprefix, const char *workdir,
      * is none to turn off, so they are already honored by not being here. */
     int want_xlate = (strcmp(rootfs, "/") != 0) || nb > 0 || cng_g_fake_id ||
                      cng_g_rewrite || cng_g_l2s || cng_g_no_ptrace ||
-                     cng_g_shared_proc;
+                     cng_g_shared_proc || cng_g_user_notif;
     if (want_xlate) {
         int mrc = cng_install_monitor(cng_g_fs);
         /* A monitor that could not be installed is not a warning to print on

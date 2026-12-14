@@ -19,6 +19,7 @@
 #include "cng/syscall.h"
 #include "cng/tty.h"
 #include "cng/uapi.h"
+#include "cng/usernotif.h"
 
 /* Must match the set handled in dispatch.c. */
 static const int path_syscalls[] = {
@@ -357,6 +358,7 @@ static int view_has_ro(void) {
  * Smaller values win on duplicate syscall numbers (ENOSYS > TRAP > ARG). */
 enum {
     ACT_ENOSYS = 0,
+    ACT_USER_NOTIF,
     ACT_TRAP,
     ACT_ARG_EPOLL_PWAIT,
     ACT_ARG_IOCTL,
@@ -388,6 +390,8 @@ struct bpf_fixup {
 #define MAX_NR_ENTRIES (NENOSYS + NPATH + NIPC + NID + NROFD + 32)
 #define MAX_BPF_FIXUPS 512
 
+static int g_force_trap;
+
 static int collect_nr_ranges(struct nr_range *out, int cap, int has_ro) {
     struct nr_range raw[MAX_NR_ENTRIES];
     int m = 0;
@@ -395,6 +399,41 @@ static int collect_nr_ranges(struct nr_range *out, int cap, int has_ro) {
     for (int i = 0; i < NENOSYS && m < MAX_NR_ENTRIES; i++) {
         uint32_t nr = (uint32_t)enosys_syscalls[i];
         raw[m++] = (struct nr_range){nr, nr, ACT_ENOSYS};
+    }
+
+    if (cng_g_user_notif && !g_force_trap) {
+        static const int un_always[] = {
+            __NR_uname, __NR_mkdirat, __NR_symlinkat, __NR_statfs,
+        };
+        for (unsigned i = 0;
+             i < sizeof un_always / sizeof un_always[0] && m < MAX_NR_ENTRIES;
+             i++) {
+            uint32_t nr = (uint32_t)un_always[i];
+            raw[m++] = (struct nr_range){nr, nr, ACT_USER_NOTIF};
+        }
+        if (!cng_g_l2s) {
+            static const int un_nol2s[] = {
+                __NR_openat,   __NR_newfstatat, __NR_statx,
+                __NR_unlinkat, __NR_renameat,   __NR_renameat2,
+            };
+            for (unsigned i = 0;
+                 i < sizeof un_nol2s / sizeof un_nol2s[0] && m < MAX_NR_ENTRIES;
+                 i++) {
+                uint32_t nr = (uint32_t)un_nol2s[i];
+                raw[m++] = (struct nr_range){nr, nr, ACT_USER_NOTIF};
+            }
+        }
+        if (!cng_g_fake_id) {
+            static const int un_nofakeid[] = {
+                __NR_faccessat, __NR_faccessat2,
+            };
+            for (unsigned i = 0; i < sizeof un_nofakeid / sizeof un_nofakeid[0] &&
+                                 m < MAX_NR_ENTRIES;
+                 i++) {
+                uint32_t nr = (uint32_t)un_nofakeid[i];
+                raw[m++] = (struct nr_range){nr, nr, ACT_USER_NOTIF};
+            }
+        }
     }
 
     int trap_nr[NPATH + NIPC + NID + NROFD + 16];
@@ -552,9 +591,9 @@ static int emit_tree(struct sock_filter *f, int *n, int cap,
     return emit_tree(f, n, cap, r, mid, hi, fix, nfix);
 }
 
-static int emit_gate_trap(struct sock_filter *f, int *n, int cap,
-                          uint32_t gate_hi, uint32_t gate_lo,
-                          uint32_t gate_end_lo) {
+static int emit_gate_ret(struct sock_filter *f, int *n, int cap,
+                         uint32_t gate_hi, uint32_t gate_lo,
+                         uint32_t gate_end_lo, uint32_t miss_action) {
     if (*n + 7 > cap)
         return -1;
     f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(
@@ -570,7 +609,7 @@ static int emit_gate_trap(struct sock_filter *f, int *n, int cap,
     f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
                                                 CNG_SECCOMP_RET_ALLOW);
     f[(*n)++] = (struct sock_filter)CNG_BPF_STMT(CNG_BPF_RET | CNG_BPF_K,
-                                                CNG_SECCOMP_RET_TRAP);
+                                                miss_action);
     return 0;
 }
 
@@ -632,8 +671,15 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
         CNG_BPF_RET | CNG_BPF_K,
         CNG_SECCOMP_RET_ERRNO | (ENOSYS & CNG_SECCOMP_RET_DATA));
     label_pos[ACT_TRAP] = n;
-    if (emit_gate_trap(f, &n, cap, gate_hi, gate_lo, gate_end_lo) < 0)
+    if (emit_gate_ret(f, &n, cap, gate_hi, gate_lo, gate_end_lo,
+                      CNG_SECCOMP_RET_TRAP) < 0)
         return -1;
+    if (cng_g_user_notif && !g_force_trap) {
+        label_pos[ACT_USER_NOTIF] = n;
+        if (emit_gate_ret(f, &n, cap, gate_hi, gate_lo, gate_end_lo,
+                          CNG_SECCOMP_RET_USER_NOTIF) < 0)
+            return -1;
+    }
 
     /* Arg-checking blocks ordered roughly by lowest nr first so tree jumps
      * stay compact; every block returns ALLOW directly on miss and jumps to
@@ -838,7 +884,8 @@ int cng_build_seccomp(struct sock_filter *f, int cap) {
 
     /* Shared gate check tail for all Arg-Check matches. */
     label_pos[ACT_TAIL_TRAP] = n;
-    if (emit_gate_trap(f, &n, cap, gate_hi, gate_lo, gate_end_lo) < 0)
+    if (emit_gate_ret(f, &n, cap, gate_hi, gate_lo, gate_end_lo,
+                      CNG_SECCOMP_RET_TRAP) < 0)
         return -1;
 
     /* Resolve every forward branch and enforce the cBPF u8 offset limit. */
@@ -1003,6 +1050,24 @@ int cng_install_seccomp(void) {
     int n = cng_build_seccomp(f, (int)(sizeof f / sizeof f[0]));
     if (n < 0)
         return -EINVAL; /* the buffer cannot hold the filter: ours, not the host's */
+
+    if (cng_g_user_notif) {
+        int ur = cng_usernotif_install(f, n);
+        if (ur == 0) {
+            memcpy(g_base, f, (size_t)n * sizeof f[0]);
+            g_base_n = n;
+            return 0;
+        }
+        cng_dprintf(2,
+                    "chroot-ng: warning: --user-notif unavailable (errno %d); "
+                    "falling back to SIGSYS\n",
+                    -ur);
+        cng_g_user_notif = 0;
+        n = cng_build_seccomp(f, (int)(sizeof f / sizeof f[0]));
+        if (n < 0)
+            return -EINVAL;
+    }
+
     struct sock_fprog prog = {.len = (uint16_t)n, .filter = f};
 
     long r = sys_prctl(CNG_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -1016,6 +1081,24 @@ int cng_install_seccomp(void) {
         g_base_n = n;
     }
     return (int)r;
+}
+
+int cng_usernotif_trap_override(void) {
+    if (!cng_g_user_notif_live)
+        return 0;
+    struct sock_filter f[CNG_SECCOMP_MAX_INSNS];
+    g_force_trap = 1;
+    int n = cng_build_seccomp(f, (int)(sizeof f / sizeof f[0]));
+    g_force_trap = 0;
+    if (n < 0)
+        return -EINVAL;
+    int r = install_filter(f, n);
+    if (r == 0) {
+        memcpy(g_base, f, (size_t)n * sizeof f[0]);
+        g_base_n = n;
+        cng_g_user_notif_live = 0;
+    }
+    return r;
 }
 
 struct cng_tramp_fast cng_g_tramp_fast;

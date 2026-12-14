@@ -25,6 +25,7 @@
 #include "cng/syscall.h"
 #include "cng/tty.h"
 #include "cng/uapi.h"
+#include "cng/usernotif.h"
 
 /* cng_g_fs, the published fs view, lives in path.c. */
 
@@ -6400,6 +6401,8 @@ static long dispatch_1(long nr, long a0, long a1, long a2, long a3, long a4,
         if ((*(unsigned *)(sb + STAT_MODE_OFF) & 0170000) != 0040000)
             return -ENOTDIR;
         cng_fs_chroot(cng_g_fs, gc, hp);
+        if (cng_g_user_notif_live)
+            cng_usernotif_trap_override();
         return 0;
     }
 
