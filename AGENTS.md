@@ -23,7 +23,7 @@ General:
 * Run test suite after finishing changes.
 * Never make a failing test pass by weakening it. Investigate the root cause of test failure. If the test indeed faulty, ask the project owner first before making changes.
 * If all tests passed and there are no already staged files, commit your changes to current branch.
-* Never run `git push`.
+* Pushing via `git push` is allowed directly to the owner's primary remote (`origin`, `https://github.com/Xieansecn/fake-chroot-ng`); never push to `upstream` (`sylirre/fake-chroot-ng`).
 
 Commit messages:
 
